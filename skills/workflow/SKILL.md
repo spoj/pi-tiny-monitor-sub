@@ -26,7 +26,7 @@ Write the workflow as an ES module in a fresh `mktemp -d /tmp/workflow-XXXX` dir
 
 Import `agent` from the `file://` URL of `wf.mjs` in this skill's directory. `agent(task, { model, tools, json })` runs one `pi-sub -p` child and resolves to its final answer, or with `json: true` to the JSON block the answer ends with; it rejects when the child fails or that JSON does not parse. `model` takes `provider/id[:thinking]` and defaults to Pi's default model; `tools` takes a `--tools` allowlist. The task's first line labels its progress lines, so make it distinctive. `WF_CONCURRENCY` (default 16) and `WF_MAX_AGENTS` (default 100) cap the children running at once and the calls per run, cached ones included.
 
-Answers are saved in `out/` beside the script; rerunning it runs only new, changed and failed calls, so edit and rerun it to resume or adjust a stopped run. Keep timestamps and random values out of tasks, or reruns will not find their saved answers. Saved answers do not notice changed files, so use a fresh directory when agents must look again.
+Answers are saved in `out/` beside the script, even with `--no-session`. Rerunning it under the same Pi profile runs only new, changed and failed calls, so edit and rerun it to resume or adjust a stopped run. Keep timestamps and random values out of tasks, or reruns will not find their saved answers. Saved answers do not notice changed files, so use a fresh directory when agents must look again.
 
 - Children start with none of this conversation but read the same AGENTS.md files: every task states the goal, paths, constraints and answer format.
 - Parallel writers must own disjoint files or separate git worktrees, and must not commit, whatever their AGENTS.md says.

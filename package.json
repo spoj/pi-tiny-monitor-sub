@@ -1,11 +1,11 @@
 {
   "name": "pi-tiny-monitor-sub",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Parent-linked child Pi sessions and workflows for pi-tiny-monitor",
   "type": "module",
   "keywords": ["pi-package"],
   "license": "MIT",
-  "files": ["README.md", "src", "bin", "skills"],
+  "files": ["README.md", "CHANGELOG.md", "src", "bin", "skills"],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/spoj/pi-tiny-monitor-sub.git"
@@ -22,7 +22,7 @@
     "@earendil-works/pi-coding-agent": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "^1.6.0",
+    "@earendil-works/pi-coding-agent": "^1.10.0",
     "@types/node": "^22.19.19",
     "typescript": "^7.0.2",
     "vitest": "^4.1.9"

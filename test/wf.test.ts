@@ -96,6 +96,22 @@ describe("wf agent()", () => {
 		expect(tasks().sort()).toEqual(["fail", "model", "new", "text", "tools"]);
 	});
 
+	it("keeps cached answers separate across Pi profiles", () => {
+		const { run, tasks } = setup();
+		const body = settle('agent("same")');
+		const first = run(body, { PI_CODING_AGENT_DIR: "one" });
+		run(body, { PI_CODING_AGENT_DIR: "two" });
+		expect(tasks()).toEqual(["same"]);
+		expect(run(body, { PI_CODING_AGENT_DIR: "one" })).toEqual(first);
+		expect(tasks()).toEqual([]);
+	});
+
+	it.each([["WF_CONCURRENCY", "0"], ["WF_CONCURRENCY", "1.5"], ["WF_MAX_AGENTS", "oops"]])("rejects invalid %s=%s", (name, value) => {
+		const { run, tasks } = setup();
+		expect(() => run(settle('agent("one")'), { [name]: value })).toThrow(`${name} must be a positive integer`);
+		expect(tasks()).toEqual([]);
+	});
+
 	it("stops in-flight children when the workflow exits early", async () => {
 		const { run, calls } = setup();
 		expect(() => run(`await Promise.all([agent("fail"), agent("slow")]);`)).toThrow();

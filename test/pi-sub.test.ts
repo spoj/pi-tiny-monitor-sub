@@ -60,6 +60,21 @@ describe("pi-sub", () => {
 		expect(session.header.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 	});
 
+	it("creates a lazy session directory without creating the parent file", () => {
+		const sessions = join(temp("pi-sub-root-"), "new", "sessions");
+		const parent = join(sessions, "parent.jsonl");
+		const { args } = run({ PI_SESSION_FILE: parent });
+		expect(readdirSync(sessions).map((name) => join(sessions, name))).toEqual([args[1]]);
+		expect(JSON.parse(readFileSync(args[1], "utf8")).parentSession).toBe(parent);
+	});
+
+	it("skips the session header for an explicitly ephemeral child", () => {
+		const { sessions, parent } = sessionDirectory();
+		const { args } = run({ PI_SESSION_FILE: parent }, { command: [process.execPath, script, "--no-session"] });
+		expect(args).toEqual(["--no-session", "-p", 'task with "quotes"']);
+		expect(readdirSync(sessions)).toEqual([]);
+	});
+
 	it.skipIf(process.platform === "win32")("records paths that need escaping", () => {
 		const { parent, header } = sessionDirectory();
 		const { directory } = run({ PI_SESSION_FILE: parent }, { name: 'quote" back\\slash' });

@@ -9,4 +9,4 @@ description: Delegate a self-contained task to a child Pi agent. Use when work c
 - The child starts with none of this conversation. Put the goal, relevant paths, constraints, and the expected answer in the task.
 - Pick the child's model with `--model provider/id[:thinking]`.
 - Bound long runs with `timeout`, for example `timeout 2h pi-sub -p "TASK"`.
-- The child's session file is written beside this session's file; read it to inspect the child's work.
+- Saved children write their session files beside this session's file; read them to inspect their work. An unsaved parent or `pi-sub --no-session` keeps the child in memory.

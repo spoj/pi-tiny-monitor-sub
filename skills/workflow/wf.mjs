@@ -5,8 +5,14 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const piSub = fileURLToPath(new URL("../../bin/pi-sub.mjs", import.meta.url));
-const limit = Number(process.env.WF_CONCURRENCY ?? 16);
-const cap = Number(process.env.WF_MAX_AGENTS ?? 100);
+function positiveLimit(name, fallback) {
+	const value = Number(process.env[name] ?? fallback);
+	if (!Number.isSafeInteger(value) || value < 1) throw new Error(`${name} must be a positive integer`);
+	return value;
+}
+
+const limit = positiveLimit("WF_CONCURRENCY", 16);
+const cap = positiveLimit("WF_MAX_AGENTS", 100);
 const outDir = join(dirname(process.argv[1]), "out");
 mkdirSync(outDir, { recursive: true });
 const copies = new Map();
@@ -24,7 +30,10 @@ export async function agent(task, { model, tools, json } = {}) {
 	const n = ++started;
 	if (n > cap) throw new Error(`WF_MAX_AGENTS (${cap}) reached`);
 	const prompt = json ? `${task}\n\nEnd your reply with the result as JSON in a \`\`\`json fenced block.` : task;
-	const key = createHash("sha256").update(JSON.stringify([prompt, model, tools])).digest("hex").slice(0, 16);
+	// Pi passes --agent-dir to children through the environment. Never replay a different profile's answer.
+	const inputs = [prompt, model, tools];
+	if (process.env.PI_CODING_AGENT_DIR) inputs.push(process.env.PI_CODING_AGENT_DIR);
+	const key = createHash("sha256").update(JSON.stringify(inputs)).digest("hex").slice(0, 16);
 	// Identical calls are independent samples, such as votes, so each occurrence keeps its own answer.
 	const copy = (copies.get(key) ?? 0) + 1;
 	copies.set(key, copy);
