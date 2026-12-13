@@ -71,6 +71,13 @@ describe("wf agent()", () => {
 		expect(calls().some(([, , task]) => task === long)).toBe(true);
 	});
 
+	it("reports the child's error when it exits before reading a large prompt", () => {
+		const { run } = setup();
+		const command = [process.execPath, "-e", 'console.error("startup failed"); process.exitCode = 2;', "--"];
+		const [result] = run(settle('agent("x".repeat(2_000_000))'), { PI_SUB_COMMAND: JSON.stringify(command) });
+		expect(result).toEqual({ error: "exit 2: startup failed" });
+	});
+
 	it("resolves to the answer's final JSON block and rejects failures, other answers, and calls past WF_MAX_AGENTS", () => {
 		const { run } = setup();
 		const [json, quoted, cut, text, fail, over] = run(

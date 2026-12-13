@@ -55,11 +55,14 @@ export async function agent(task, { model, tools, json } = {}) {
 				let stderr = "";
 				child.stdout.setEncoding("utf8").on("data", (chunk) => (answer += chunk));
 				child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
+				// Pi can fail before reading a long prompt. Wait for its exit status and stderr rather than reporting EPIPE.
+				let stdinError;
 				const code = await new Promise((resolve, reject) => {
 					child.on("error", reject).on("close", resolve);
-					child.stdin.on("error", reject).end(prompt);
+					child.stdin.on("error", (error) => (stdinError = error)).end(prompt);
 				}).finally(() => children.delete(child));
 				if (code !== 0) throw new Error(`exit ${code}: ${stderr.trim().slice(-300)}`);
+				if (stdinError) throw stdinError;
 				console.log(`#${n} done in ${Math.round((Date.now() - startedAt) / 1000)}s: ${file}`);
 			} finally {
 				const next = waiting.shift();
