@@ -81,6 +81,17 @@ describe("pi-sub", () => {
 		expect(header().header).toMatchObject({ cwd: directory, parentSession: parent });
 	});
 
+	it("pins parent size in bytes unless --fresh or --no-session is requested", () => {
+		const { parent } = sessionDirectory();
+		writeFileSync(parent, "中文");
+		const inspect = 'console.log(JSON.stringify([process.env.PI_SUB_MODE, process.env.PI_SUB_PARENT_BYTES, process.argv.at(-1)]))';
+		const env = { PI_SESSION_FILE: parent, PI_SUB_COMMAND: JSON.stringify([process.execPath, "-e", inspect, "--"]) };
+		const probe = (...flags: string[]) => run(env, { command: [process.execPath, script, ...flags, "--"], task: "--fresh" }).args;
+		expect(probe()).toEqual(["context", "6", "--fresh"]);
+		expect(probe("--fresh")).toEqual(["fresh", "0", "--fresh"]);
+		expect(probe("--no-session")).toEqual(["fresh", "0", "--fresh"]);
+	});
+
 	it("leaves session selection to Pi without a parent", () => {
 		expect(run({}).args).toEqual(["-p", 'task with "quotes"']);
 	});

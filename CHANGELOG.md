@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.0]
+
+- Give `pi-sub` the last ten user messages and a path to a frozen transcript. Use `--fresh` to send only the task, as workflows do. Earlier workflow answers are not reused.
+- Mark the first prompt as a subagent assignment. Under `monitor`, print the saved child session path for follow-ups.
+
 ## [0.2.2]
 
 - Remove unused session headers when Pi fails to launch. Give concurrent workflow runs separate staging files.

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import piTinyMonitorSub from "../src/index.ts";
 
 const bin = fileURLToPath(new URL("../bin", import.meta.url));
-const keys = ["PATH", "PI_SESSION_FILE", "PI_SUB_COMMAND"];
+const keys = ["PATH", "PI_SESSION_FILE", "PI_SUB_COMMAND", "PI_SUB_MODE", "PI_SUB_PARENT_BYTES"];
 const original = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
 
 function setup(sessionFile: string | undefined) {
@@ -46,6 +46,20 @@ describe("monitor-sub extension", () => {
 		process.argv[1] = script;
 		expect(JSON.parse(process.env.PI_SUB_COMMAND!)).toEqual([process.execPath, ...process.execArgv]);
 		session.shutdown();
+	});
+
+	it("marks only the first child input, including piped tasks, and keeps its images", () => {
+		process.env.PI_SUB_MODE = "fresh";
+		process.env.PI_SUB_PARENT_BYTES = "123";
+		const pi = { on: vi.fn() };
+		piTinyMonitorSub(pi as never);
+		const { input } = Object.fromEntries(pi.on.mock.calls);
+		const ctx = { sessionManager: { getHeader: () => ({}), getSessionFile: () => undefined } };
+		const event = { text: "review", images: [{ type: "image", data: "test" }] };
+		expect(input(event, ctx)).toEqual({ action: "transform", text: expect.stringContaining("<parent_task>\nreview\n</parent_task>"), images: event.images });
+		expect(input(event, ctx)).toBeUndefined();
+		expect(process.env.PI_SUB_MODE).toBeUndefined();
+		expect(process.env.PI_SUB_PARENT_BYTES).toBeUndefined();
 	});
 
 	it("follows a replacement session", () => {

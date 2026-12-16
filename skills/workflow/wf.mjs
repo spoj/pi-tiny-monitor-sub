@@ -5,6 +5,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const piSub = fileURLToPath(new URL("../../bin/pi-sub.mjs", import.meta.url));
+const taskFormatVersion = "task-only-v1"; // Invalidate answers from before the task-only marker.
+
 function positiveLimit(name, fallback) {
 	const value = Number(process.env[name] ?? fallback);
 	if (!Number.isSafeInteger(value) || value < 1) throw new Error(`${name} must be a positive integer`);
@@ -32,7 +34,7 @@ export async function agent(task, { model, tools, json } = {}) {
 	const prompt = json ? `${task}\n\nEnd your reply with the result as JSON in a \`\`\`json fenced block.` : task;
 	// A workflow can run against several checkouts. Scope both the cache and the queued child to this directory.
 	const cwd = process.cwd();
-	const inputs = [prompt, model, tools, cwd];
+	const inputs = [taskFormatVersion, prompt, model, tools, cwd];
 	if (process.env.PI_CODING_AGENT_DIR) inputs.push(process.env.PI_CODING_AGENT_DIR);
 	const key = createHash("sha256").update(JSON.stringify(inputs)).digest("hex").slice(0, 16);
 	// Identical calls are independent samples, such as votes, so each occurrence keeps its own answer.
@@ -51,7 +53,7 @@ export async function agent(task, { model, tools, json } = {}) {
 			try {
 				const startedAt = Date.now();
 				// Pi reads piped stdin as the prompt, which keeps long tasks clear of argv limits.
-				const child = spawn(process.execPath, [piSub, "-p", ...(model ? ["--model", model] : []), ...(tools === undefined ? [] : ["--tools", tools])], { cwd });
+				const child = spawn(process.execPath, [piSub, "--fresh", "-p", ...(model ? ["--model", model] : []), ...(tools === undefined ? [] : ["--tools", tools])], { cwd });
 				children.add(child);
 				let stderr = "";
 				child.stdout.setEncoding("utf8").on("data", (chunk) => (answer += chunk));

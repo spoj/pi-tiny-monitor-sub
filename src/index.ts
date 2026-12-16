@@ -1,11 +1,22 @@
 import { delimiter } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { handoff } from "./handoff.ts";
 
 const bin = fileURLToPath(new URL("../bin", import.meta.url));
 
 export default function piTinyMonitorSub(pi: ExtensionAPI): void {
 	let restore: (() => void) | undefined;
+	let mode = process.env.PI_SUB_MODE;
+	const bytes = mode === "context" ? Number(process.env.PI_SUB_PARENT_BYTES) : 0;
+	delete process.env.PI_SUB_MODE;
+	delete process.env.PI_SUB_PARENT_BYTES;
+	if (mode) pi.on("input", (event, ctx) => {
+		if (!mode) return;
+		mode = undefined;
+		const parent = ctx.sessionManager.getHeader()?.parentSession;
+		return { action: "transform", text: handoff(event.text, parent, bytes, ctx.sessionManager.getSessionFile()), images: event.images };
+	});
 
 	pi.on("session_start", (_event, ctx) => {
 		// Node reads and writes Windows' Path through PATH.
