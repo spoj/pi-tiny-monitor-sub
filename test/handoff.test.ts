@@ -38,14 +38,13 @@ it("quotes just ten recent user texts and freezes the active, edited branch at l
 	expect(context).not.toMatch(/abandoned|removed|original|future|hidden|pixels/);
 });
 
-it("caps long previews and skips bridge receipts and reply metadata", () => {
-	const delivery = (obj: object) => `[letmeknow] ${JSON.stringify({ type: "message", content: JSON.stringify(obj) })}`;
-	const source = jsonl(user(1, "x".repeat(5000)), user(2, delivery({ message: { text: "my words", reply_to_message: { text: "quoted" } } })),
-		user(3, delivery({ result: true })), user(4, "[letmeknow] 1 event saved to /file"));
+it("treats user text as opaque and caps previews without shortening the transcript", () => {
+	const literal = '[example] {"text":"data","id":1}';
+	const source = jsonl(user(1, "x".repeat(5000)), user(2, literal));
 	writeFileSync(parent, source);
 	const prompt = handoff("review", parent, source.length, child);
-	expect(prompt).toContain("my words");
-	expect(prompt).not.toMatch(/quoted|result|letmeknow|file<|x{2001}/);
+	expect(prompt).toContain(`<message>${literal}</message>`);
+	expect(prompt).toContain(`<message>${"x".repeat(2000)}…</message>`);
 	expect(readFileSync(snapshot, "utf8")).toContain("x".repeat(5000));
 });
 

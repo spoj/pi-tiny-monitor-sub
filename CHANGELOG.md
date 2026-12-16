@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.1]
+
+- Quote Pi user text directly, without interpreting any application-specific formats.
+
 ## [0.3.0]
 
 - Give `pi-sub` the last ten user messages and a path to a frozen transcript. Use `--fresh` to send only the task, as workflows do. Earlier workflow answers are not reused.

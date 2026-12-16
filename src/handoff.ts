@@ -6,27 +6,13 @@ function quote(text: string) {
 	return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
-function userText(text: string) {
-	// A bridge delivery can include a quoted message, a receipt or a file pointer. Never open paths from user input.
-	if (!text.startsWith("[letmeknow] ")) return text;
-	try {
-		const event = JSON.parse(text.slice(text.indexOf("{")));
-		if (event.type !== "message" || typeof event.content !== "string") return "";
-		if (!event.content.startsWith("{")) return event.content;
-		const { message } = JSON.parse(event.content);
-		return String(message?.text ?? message?.caption ?? "");
-	} catch { return ""; }
-}
-
 function references(parent: string, bytes: number, child: string) {
 	const source = readFileSync(parent).subarray(0, bytes).toString("utf8");
 	const entries = parseSessionEntries(source).filter(entry => entry.type !== "session");
 	const { messages } = buildSessionContext(entries);
-	const recent = messages.flatMap(m => {
-		if (m.role !== "user") return [];
-		const text = typeof m.content === "string" ? m.content : m.content.map(b => b.type === "text" ? b.text : "").join("\n");
-		return userText(text).trim();
-	}).filter(Boolean).slice(-10);
+	const recent = messages.filter(m => m.role === "user")
+		.map(m => typeof m.content === "string" ? m.content : m.content.filter(b => b.type === "text").map(b => b.text).join("\n"))
+		.filter(text => text.trim()).slice(-10);
 	const snapshot = `${child}.context.txt`;
 	const transcript = convertToLlm(messages).map(m => m.role === "toolResult"
 		? `[Tool result: ${m.toolName}]: ${m.content.map(b => b.type === "text" ? b.text : "[image]").join("\n")}`
