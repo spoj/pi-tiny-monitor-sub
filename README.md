@@ -10,7 +10,7 @@ pi-sub -p "Review src/ for correctness bugs. Report findings with file paths."
 
 Run it through `monitor` to keep the parent turn available; the child's final answer arrives as monitor output. The bundled `pi-sub` skill tells the model how to delegate this way.
 
-`pi-sub` writes the child's session header beside the parent session, then runs Pi with `--session FILE`. It creates the session directory if Pi has not yet done so. An unsaved parent or an explicit `pi-sub --no-session` starts an in-memory child instead, with no session file or link. Outside a Pi session it runs plain `pi`. It is a Node script with `sh` and `.cmd` wrappers, so it works from Unix shells, Git Bash, and PowerShell.
+`pi-sub` writes the child's session header beside the parent session, then runs Pi with `--session FILE`. It creates the session directory if Pi has not yet done so. An unsaved parent or an explicit `pi-sub --no-session` starts an in-memory child instead, with no session file or link. Outside a Pi session it looks for a directly executable `pi` on `PATH`. On Windows with only a `pi.cmd` shim, run `pi-sub` from within Pi so it can reuse the parent command without routing prompts through a shell.
 
 At session start the extension puts `bin/` on Pi's `PATH`, exports the session file as `PI_SESSION_FILE` as Pi's bash tool does for its own commands, and exports the command that launched Pi as `PI_SUB_COMMAND`. The child runs that same Pi directly; on Windows `pi` is a `.cmd` shim that Node cannot spawn without a shell. Commands started by `monitor` inherit these settings. Pi also passes its `--agent-dir` profile to children via `PI_CODING_AGENT_DIR`. Session shutdown restores the previous values.
 

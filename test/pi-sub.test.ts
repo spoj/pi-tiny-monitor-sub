@@ -81,7 +81,7 @@ describe("pi-sub", () => {
 		expect(header().header).toMatchObject({ cwd: directory, parentSession: parent });
 	});
 
-	it("runs plain pi outside a Pi session", () => {
+	it("leaves session selection to Pi without a parent", () => {
 		expect(run({}).args).toEqual(["-p", 'task with "quotes"']);
 	});
 
@@ -91,9 +91,17 @@ describe("pi-sub", () => {
 		expect(args).toEqual(["--session", header().file, "-p", "task"]);
 	});
 
-	it("exits with the child's status", () => {
+	it("removes the child header if Pi never starts", () => {
+		const { sessions, parent } = sessionDirectory();
+		expect(() => run({ PI_SESSION_FILE: parent, PI_SUB_COMMAND: JSON.stringify([join(sessions, "not-found")]) })).toThrow();
+		expect(readdirSync(sessions)).toEqual([]);
+	});
+
+	it("keeps the session and exit status of a child that started and failed", () => {
+		const { sessions, parent } = sessionDirectory();
 		const exit = join(temp("pi-sub-fake-"), "exit.mjs");
 		writeFileSync(exit, "process.exit(3);\n");
-		expect(() => run({ PI_SUB_COMMAND: JSON.stringify([process.execPath, exit]) })).toThrow(expect.objectContaining({ status: 3 }));
+		expect(() => run({ PI_SESSION_FILE: parent, PI_SUB_COMMAND: JSON.stringify([process.execPath, exit]) })).toThrow(expect.objectContaining({ status: 3 }));
+		expect(readdirSync(sessions)).toHaveLength(1);
 	});
 });

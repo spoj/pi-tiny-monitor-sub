@@ -80,8 +80,10 @@ export async function agent(task, { model, tools, json } = {}) {
 		}
 		// Saved only once the answer parses, so a rerun retries failures; the rename keeps a stopped run from leaving a cut-off file.
 		if (!cached) {
-			writeFileSync(`${file}.tmp`, answer);
-			renameSync(`${file}.tmp`, file);
+			// Simultaneous resumes must not share a staging file.
+			const pending = `${file}.${process.pid}.tmp`;
+			writeFileSync(pending, answer);
+			renameSync(pending, file);
 		}
 		return result;
 	} catch (error) {

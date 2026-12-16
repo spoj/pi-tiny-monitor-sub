@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -101,6 +101,19 @@ describe("wf agent()", () => {
 		expect(tasks()).toEqual(["fail"]);
 		run(body.replace("p/m", "p/n").replace('"read"', '"bash"').replace('agent("task")', 'agent("text")').replace('agent("fail")', 'agent("fail"), agent("new")'));
 		expect(tasks().sort()).toEqual(["fail", "model", "new", "text", "tools"]);
+	});
+
+	it("leaves another writer's unfinished cache entry alone", () => {
+		const { run } = setup();
+		const body = settle('agent("same")');
+		run(body);
+		const dir = join(directory, "out");
+		const file = join(dir, readdirSync(dir)[0]!);
+		renameSync(file, file + ".tmp");
+		const pending = readFileSync(file + ".tmp", "utf8");
+		run(body);
+		expect(readFileSync(file + ".tmp", "utf8")).toBe(pending);
+		expect(readFileSync(file, "utf8")).toMatch(/^same /);
 	});
 
 	it("does not reuse one checkout's answers in another directory", () => {

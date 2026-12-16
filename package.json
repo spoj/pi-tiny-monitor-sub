@@ -1,6 +1,6 @@
 {
   "name": "pi-tiny-monitor-sub",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Parent-linked child Pi sessions and workflows for pi-tiny-monitor",
   "type": "module",
   "keywords": ["pi-package"],

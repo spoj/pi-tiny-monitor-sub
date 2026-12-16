@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.2.2]
+
+- Remove unused session headers when Pi fails to launch. Give concurrent workflow runs separate staging files.
+
 ## [0.2.1]
 
 - Keep one helper directory on PATH in nested sessions.

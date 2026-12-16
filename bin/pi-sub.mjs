@@ -1,13 +1,14 @@
 // Runs pi with the calling Pi session recorded as parentSession.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 const parent = process.env.PI_SESSION_FILE;
 // The extension exports how the parent Pi was launched; `pi` itself is a .cmd shim on Windows, which spawn cannot run.
 const [command, ...prefix] = JSON.parse(process.env.PI_SUB_COMMAND ?? '["pi"]');
 const args = process.argv.slice(2);
+let sessionFile;
 if (parent && !args.includes("--no-session")) {
 	const id = randomUUID();
 	const timestamp = new Date().toISOString();
@@ -17,12 +18,23 @@ if (parent && !args.includes("--no-session")) {
 	// Pi creates the directory lazily, so it may not exist before the first user message.
 	mkdirSync(dirname(parent), { recursive: true, mode: 0o700 });
 	writeFileSync(file, `${JSON.stringify(header)}\n`, { flag: "wx", mode: 0o600 });
+	sessionFile = file;
 	args.unshift("--session", file);
 }
-const child = spawn(command, [...prefix, ...args], { stdio: "inherit" });
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => child.kill(signal));
-child.on("error", (error) => {
+// Only a launch failure leaves a header we still own. Never erase a session after Pi started.
+function failed(error) {
+	if (sessionFile) rmSync(sessionFile, { force: true });
 	console.error(`pi-sub: ${error.message}`);
 	process.exit(1);
-});
+}
+
+let child;
+try {
+	child = spawn(command, [...prefix, ...args], { stdio: "inherit" });
+} catch (error) {
+	failed(error);
+}
+child.once("spawn", () => { sessionFile = undefined; });
+child.on("error", failed);
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => child.kill(signal));
 child.on("exit", (code) => process.exit(code ?? 1));
