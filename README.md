@@ -25,7 +25,7 @@ const files = await agent("List the TypeScript modules under src/.", { json: tru
 const reviews = await Promise.allSettled(files.map((file) => agent(`Review ${file} for correctness bugs.`)));
 ```
 
-`agent(task, { model, tools, json })` runs `pi-sub -p`, with at most `WF_CONCURRENCY` (default 16) children at once and `WF_MAX_AGENTS` (default 100) calls per run. Both limits must be positive integers. Each answer is saved in `out/` beside the script, even with `--no-session`. Rerunning the script reuses unchanged calls within the same Pi profile, so a stopped or edited workflow resumes instead of starting over.
+`agent(task, { model, tools, json })` runs `pi-sub -p`, with at most `WF_CONCURRENCY` (default 16) children at once and `WF_MAX_AGENTS` (default 100) calls per run. Both limits must be positive integers. Each answer is saved in `out/` beside the script, even with `--no-session`. Rerunning the script reuses unchanged calls within the same working directory and Pi profile, so a stopped or edited workflow resumes instead of starting over.
 
 ## Install
 
@@ -43,6 +43,6 @@ pi -e ../pi-tiny-monitor -e .
 ## Development
 
 ```bash
-npm install
+npm ci
 npm run check
 ```

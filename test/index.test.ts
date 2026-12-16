@@ -58,6 +58,16 @@ describe("monitor-sub extension", () => {
 		expect(process.env.PATH?.split(delimiter).filter((entry) => entry === bin)).toHaveLength(1);
 	});
 
+	it("does not accumulate bin directories in nested sessions", () => {
+		const inherited = ["other", bin, bin].join(delimiter);
+		process.env.PATH = inherited;
+		const child = setup("/tmp/sessions/child.jsonl");
+		child.start();
+		expect(process.env.PATH).toBe([bin, "other"].join(delimiter));
+		child.shutdown();
+		expect(process.env.PATH).toBe(inherited);
+	});
+
 	it("keeps children ephemeral when the session is not saved", () => {
 		process.env.PI_SESSION_FILE = "/tmp/sessions/outer.jsonl";
 		const session = setup(undefined);

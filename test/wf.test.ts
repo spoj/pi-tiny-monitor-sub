@@ -103,6 +103,16 @@ describe("wf agent()", () => {
 		expect(tasks().sort()).toEqual(["fail", "model", "new", "text", "tools"]);
 	});
 
+	it("does not reuse one checkout's answers in another directory", () => {
+		const { run, tasks } = setup();
+		const body = settle('agent("same")');
+		const first = run(body);
+		run('process.chdir("out");' + body);
+		expect(tasks()).toEqual(["same"]);
+		expect(run(body)).toEqual(first);
+		expect(tasks()).toEqual([]);
+	});
+
 	it("keeps cached answers separate across Pi profiles", () => {
 		const { run, tasks } = setup();
 		const body = settle('agent("same")');

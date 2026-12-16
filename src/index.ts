@@ -10,7 +10,9 @@ export default function piTinyMonitorSub(pi: ExtensionAPI): void {
 	pi.on("session_start", (_event, ctx) => {
 		// Node reads and writes Windows' Path through PATH.
 		const previous = ["PI_SESSION_FILE", "PI_SUB_COMMAND", "PATH"].map((key) => [key, process.env[key]] as const);
-		process.env.PATH = `${bin}${delimiter}${process.env.PATH}`;
+		// A nested pi-sub inherits its parent's PATH. Keep one copy of our bin at the front.
+		const path = process.env.PATH?.split(delimiter) ?? [];
+		process.env.PATH = [bin, ...path.filter((entry) => entry !== bin)].join(delimiter);
 		// A Bun-compiled Pi is its own entry: argv[1] names a file inside the binary, which a child would take for a prompt.
 		const script = /^(\/\$bunfs\/|[A-Za-z]:[\\/]~BUN[\\/])/.test(process.argv[1]) ? [] : [process.argv[1]];
 		const sessionFile = ctx.sessionManager.getSessionFile();

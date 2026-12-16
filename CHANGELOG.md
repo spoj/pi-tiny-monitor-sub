@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.1]
+
+- Keep one helper directory on PATH in nested sessions.
+- Scope workflow answers to the working directory as well as the Pi profile. Older cached answers will not be reused.
+- Report child startup failures instead of broken pipes when sending long prompts.
+
 ## [0.2.0]
 
 - Keep children of unsaved sessions in memory and support explicit `pi-sub --no-session`.

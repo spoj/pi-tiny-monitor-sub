@@ -30,8 +30,9 @@ export async function agent(task, { model, tools, json } = {}) {
 	const n = ++started;
 	if (n > cap) throw new Error(`WF_MAX_AGENTS (${cap}) reached`);
 	const prompt = json ? `${task}\n\nEnd your reply with the result as JSON in a \`\`\`json fenced block.` : task;
-	// Pi passes --agent-dir to children through the environment. Never replay a different profile's answer.
-	const inputs = [prompt, model, tools];
+	// A workflow can run against several checkouts. Scope both the cache and the queued child to this directory.
+	const cwd = process.cwd();
+	const inputs = [prompt, model, tools, cwd];
 	if (process.env.PI_CODING_AGENT_DIR) inputs.push(process.env.PI_CODING_AGENT_DIR);
 	const key = createHash("sha256").update(JSON.stringify(inputs)).digest("hex").slice(0, 16);
 	// Identical calls are independent samples, such as votes, so each occurrence keeps its own answer.
@@ -50,7 +51,7 @@ export async function agent(task, { model, tools, json } = {}) {
 			try {
 				const startedAt = Date.now();
 				// Pi reads piped stdin as the prompt, which keeps long tasks clear of argv limits.
-				const child = spawn(process.execPath, [piSub, "-p", ...(model ? ["--model", model] : []), ...(tools === undefined ? [] : ["--tools", tools])]);
+				const child = spawn(process.execPath, [piSub, "-p", ...(model ? ["--model", model] : []), ...(tools === undefined ? [] : ["--tools", tools])], { cwd });
 				children.add(child);
 				let stderr = "";
 				child.stdout.setEncoding("utf8").on("data", (chunk) => (answer += chunk));
