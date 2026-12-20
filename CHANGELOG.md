@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0]
+
+- Replace the `pi-sub` launcher with `spawn_agent`, `send_message` and `followup_task`. Requires `pi-tiny-monitor` 0.3.0 or newer and Herdr Core (`hc`).
+- Start interactive Pi workers in a separate HC session. They exit after reporting and reopen their own saved session for follow-ups.
+- Start each child with only its assignment. No inherited conversation, automatic quotes, snapshots or context forks.
+- Use the same runtime for opted-in workflows. Keep concurrency limits and resume, leave strategy to the agent.
+
 ## [0.3.1]
 
 - Quote Pi user text directly, without interpreting any application-specific formats.

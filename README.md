@@ -1,53 +1,61 @@
 # pi-tiny-monitor-sub
 
-A companion to [pi-tiny-monitor](https://github.com/spoj/pi-tiny-monitor) for parent-linked child Pi sessions and the workflows built from them.
-
-`pi-sub` starts a child Pi session linked to the caller. Pass ordinary `pi` arguments except session selection options:
-
-```bash
-pi-sub -p "Check the edge case we just discussed."
-pi-sub --fresh -p "Review src/ for correctness bugs. Report findings with file paths."
-```
-
-The extension marks the first prompt as the parent’s task. By default, it also quotes up to ten recent user texts (2,000 characters each) and gives the child a path to a text snapshot of the active conversation at launch. Pi’s branch, compaction and context edits apply. The snapshot sits beside the child as `<child-session>.context.txt`. It includes tool calls and results, not system prompts, thinking or image data.
-
-The quoted text goes to the child’s model, even across providers. Use `--fresh` to omit both the quotes and the snapshot. This changes the prompt, not filesystem permissions. A missing or unsaved parent, `--no-session` or a missing transcript also means task only. Prompt wrapping needs this extension loaded in the child.
-
-Under `monitor`, the child prints its session path on stderr and returns its answer on stdout. After it finishes or you stop it, continue that exact child with `pi --session PATH -p "Follow up on X"`. `pi -c` could select a sibling.
-
-`pi-sub` writes the child's session header beside the parent session, then runs Pi with `--session FILE`. It creates the session directory if Pi has not yet done so. An unsaved parent or an explicit `pi-sub --no-session` starts an in-memory child instead, with no session file or link. Outside a Pi session it looks for a directly executable `pi` on `PATH`. On Windows with only a `pi.cmd` shim, run `pi-sub` from within Pi so it can reuse the parent command without routing prompts through a shell.
-
-At session start the extension puts `bin/` on Pi's `PATH`, exports the session file as `PI_SESSION_FILE` as Pi's bash tool does for its own commands, and exports the command that launched Pi as `PI_SUB_COMMAND`. The child runs that same Pi directly; on Windows `pi` is a `.cmd` shim that Node cannot spawn without a shell. Commands started by `monitor` inherit these settings. Pi also passes its `--agent-dir` profile to children via `PI_CODING_AGENT_DIR`. Session shutdown restores the previous values.
-
-## Workflows
-
-The bundled `workflow` skill follows Claude Code's dynamic workflows: work too big for one context runs as a script that orchestrates child agents. The model writes one only on request, when the user says "ultracode" or asks for a workflow in their own words; "ultracode on" makes that standing for every substantive task until "ultracode off". The script is an ES module that fans the work out and has other agents try to refute the results, and the model runs it through `monitor`:
-
-```js
-import { agent } from "file:///…/pi-tiny-monitor-sub/skills/workflow/wf.mjs";
-
-const files = await agent("List the TypeScript modules under src/.", { json: true });
-const reviews = await Promise.allSettled(files.map((file) => agent(`Review ${file} for correctness bugs.`)));
-```
-
-`agent(task, { model, tools, json })` runs `pi-sub --fresh -p`. Include shared context explicitly in the task. There are at most `WF_CONCURRENCY` (default 16) children at once and `WF_MAX_AGENTS` (default 100) calls per run. Both limits must be positive integers. Each answer is saved in `out/` beside the script, even with `--no-session`. Rerunning the script reuses unchanged calls within the same working directory and Pi profile, so a stopped or edited workflow resumes instead of starting over.
+Give a fresh Pi agent a task, exchange messages while it works, then follow up in its own session. Each agent runs in an interactive [Herdr Core](https://github.com/herdrdev/herdr-core) terminal. The parent can be a normal Pi TUI or RPC session, inside or outside HC.
 
 ## Install
 
-```bash
+Use Pi 1.10 or newer, Node.js, `hc` on PATH and [pi-tiny-monitor](https://github.com/spoj/pi-tiny-monitor) 0.3.0 or newer.
+
+```sh
 pi install git:github.com/spoj/pi-tiny-monitor
 pi install git:github.com/spoj/pi-tiny-monitor-sub
 ```
 
-Or try it locally:
+Start a new Pi session or use `/reload`. The background tools are not available in print or JSON mode. Version 0.4 replaces the old `pi-sub` executable. No LMK, manual server start or special parent terminal is needed.
 
-```bash
-pi -e ../pi-tiny-monitor -e .
+## Tools
+
+All three are direct Pi tools and callable from codemode. For example:
+
+```js
+const child = await tools.spawn_agent({
+  task_name: "review",
+  message: "Review parser.ts for incorrect handling of empty fields. Report findings only."
+});
+return child; // task_name, terminal, shared monitor, and session path if saved
 ```
+
+- **spawn_agent** takes a unique `task_name` (1–64 letters, digits, dots, underscores or hyphens), `message`, and optional `model` (Pi's `provider/id`), `reasoning_effort` (Pi thinking level), and `cwd` (relative to the parent). Defaults to the configured Pi model and parent's working directory. At most 16 active children per parent.
+- **send_message** takes `target` and `message`. Target a working child or sibling by name, or `parent` from a worker. This is live steering, not a durable queue. Messages to the parent can wake it. Use short plain text (8 KiB max); HC refuses blocked or unready workers. Never force a message into a dialog.
+- **followup_task** takes `target` and `message`. Reopens the named child's saved Pi session with the same working directory and model selection. Wait for completion before following up. References are stored on the parent's active branch and survive a parent restart.
+
+Each launch returns immediately. The final text or an error arrives automatically. End the turn to wait. The child exits once Pi settles, including retries and queued work; the terminal is removed. A saved child gets a new session header with a `parentSession` link, **not** the parent's conversation. No quotes, snapshots or context forks. An unsaved parent gets in-memory children without follow-ups.
+
+## Inspect and stop
+
+The first launch starts one shared inbox under `HC_SESSION=pi-subs`. The monitor observes that inbox. HC owns the worker terminals and reports exits through its event stream. Use the returned terminal ID:
+
+```sh
+HC_SESSION=pi-subs hc ls
+HC_SESSION=pi-subs hc read t2
+HC_SESSION=pi-subs hc attach t2
+HC_SESSION=pi-subs hc interrupt t2
+```
+
+In PowerShell set `$env:HC_SESSION = 'pi-subs'` in a separate shell. If you use a custom HC socket, clear `HC_SOCKET` first. To stop the entire team, use `monitor_stop` with the shared monitor ID. Closing or reloading the parent ends its team too. The inbox checks the owner's PID in case of a crash. A new delegation creates a new inbox if needed.
+
+The separate HC session keeps the normal terminal list clean; it is **not a sandbox**. Workers run as your user, have access to your files and global Pi profile, and read local agent instructions. They use HC's login environment, not arbitrary exports from the parent shell. They start with `--no-approve` to avoid loading project-local extensions or prompting for trust unattended. The launcher uses private temporary files for a single task and its result, keeping long prompts out of argv and final answers out of terminal scraping. Normal Pi history, HC state and monitor logs can contain private data.
+
+## Workflows
+
+The [workflow skill](skills/workflow/SKILL.md) is opt-in. Node scripts under `monitor` call `agent(task, { model, tools, json })` from [wf.mjs](skills/workflow/wf.mjs). They use the same interactive HC workers. By default at most 16 run together and 100 calls are allowed per script (`WF_CONCURRENCY`, `WF_MAX_AGENTS`). Successful answers are cached in `out/` beside the script, even if Pi sessions are unsaved.
 
 ## Development
 
-```bash
+```sh
 npm ci
 npm run check
+npm run smoke
 ```
+
+The smoke test needs `hc` and an adjacent `../pi-tiny-monitor` checkout. It runs real Pi and HC processes against a loopback test model, using disposable sessions, a scratch profile and isolated HC paths. Set `PI_SMOKE_SCALE=32` for a larger workflow test.
