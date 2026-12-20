@@ -25,7 +25,7 @@ function setup({ session = "/parent.jsonl", mode = "tui", request = "", listener
 	const entries: any[] = [];
 	const stop = vi.fn();
 	const ctx = {
-		mode, cwd: resolve("work"),
+		mode, cwd: resolve("work"), isIdle: () => true,
 		sessionManager: { getBranch: () => entries.slice(), getSessionFile: () => session || undefined },
 		shutdown: vi.fn(),
 	};
@@ -81,7 +81,7 @@ describe("Pi subagent tools", () => {
 		await expect(call("followup_task", more)).rejects.toThrow(/running/);
 		work[0]({ answer: "done" });
 		await Promise.resolve();
-		expect(pi.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ content: "[Agent alpha completed]\ndone" }), { deliverAs: "steer", triggerTurn: true });
+		expect(pi.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ content: [{ type: "text", text: "[Agent alpha completed]\ndone" }] }), { deliverAs: "steer", triggerTurn: true });
 		await call("followup_task", more);
 		expect(run.mock.calls[2][0]).toMatchObject({ task: "alpha", message: "again", session: "/child.jsonl", model: "p/m" });
 		expect(entries).toHaveLength(2);
@@ -90,6 +90,24 @@ describe("Pi subagent tools", () => {
 		work[1]({ error: "late" });
 		await Promise.resolve();
 		expect(pi.sendMessage).toHaveBeenCalledTimes(1);
+	});
+
+	it("ignores the observer's startup screen and survives a burst split across UTF-8 chunks", async () => {
+		fakeTeam();
+		const { call, pi, emit } = setup();
+		await call("spawn_agent", first);
+		const { onData } = pi.events.emit.mock.calls[0][1];
+		const payload = Buffer.from("\x1b[!p\x1b[=0;1u[Message from alpha] 你好\r\n" + "line\n".repeat(550));
+		onData(payload.subarray(0, payload.indexOf("好") + 1));
+		onData(payload.subarray(payload.indexOf("好") + 1));
+		expect(pi.sendMessage).toHaveBeenCalledOnce();
+		const { content } = pi.sendMessage.mock.calls[0][0];
+		expect(content).toHaveLength(551);
+		expect(content[0].text).toBe("[Message from alpha] 你好");
+		emit("message_start", { message: { role: "custom", customType: "pi-sub", content } });
+		onData(Buffer.from("[Message from alpha] still here\n"));
+		expect(pi.sendMessage).toHaveBeenCalledTimes(2);
+		await emit("session_shutdown");
 	});
 
 	it("rejects duplicate names, an unavailable target, and aborted launches", async () => {
@@ -152,6 +170,8 @@ describe("worker", () => {
 		writeFileSync(file, JSON.stringify({ message: "study the code", task: "alpha", team: "inbox-X", hcSession: "test" }));
 		const h = setup({ request: file });
 		const prompt = h.emit("input", { text: "Pi subagent assignment" });
+		expect(existsSync(file)).toBe(true);
+		h.emit("agent_start");
 		return { ...h, file, prompt };
 	}
 

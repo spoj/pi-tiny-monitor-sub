@@ -1,4 +1,4 @@
-export type Observer = { id: string; done: Promise<unknown>; stop(): Promise<void> };
+export type Observer = { id: string; done: Promise<{ sessionShutdown?: boolean }>; stop(): Promise<void> };
 export type Assignment = { task: string; message: string; team: string; hcSession: string };
 export type Agent = { task: string; cwd: string; model?: string; reasoning?: string; session?: string };
 export type Outcome = { answer: string; error?: never } | { error: string; answer?: never };

@@ -1,10 +1,13 @@
 import { resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { stripVTControlCharacters } from "node:util";
 import { Type } from "typebox";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { send, Team, type Agent, type Observer } from "./runtime.mjs";
 import { worker } from "./worker.ts";
 
 const record = "pi-tiny-monitor-sub:agent";
+const maxActive = 16;
 const task = Type.String({ pattern: "^[a-zA-Z0-9_.-]{1,64}$", description: "Task name (letters, digits, ._-)" });
 const message = Type.String({ minLength: 1 });
 const started = Type.Object({
@@ -17,12 +20,34 @@ function piCommand() {
 	return [process.execPath, ...process.execArgv, ...script];
 }
 
-function observe(pi: ExtensionAPI, cwd: string, argv: string[], env: NodeJS.ProcessEnv) {
+function observe(pi: ExtensionAPI, cwd: string, argv: string[], env: NodeJS.ProcessEnv, notify: (s: string) => void, shutdown: () => void) {
+	// The observer starts with an ANSI screen dump. Consume complete message
+	// lines directly: a burst must not permanently silence a long-lived inbox.
+	const decoder = new StringDecoder();
+	let pending = "";
+	let seenMessage = false;
 	let handle: Observer | undefined;
 	let failure: Error | undefined;
 	pi.events.emit("pi-tiny-monitor:run", {
 		argv, cwd, env, command: `Pi agent inbox · HC_SESSION=${env.HC_SESSION} · ${argv.at(-1)}`,
-		onStart: (run: Observer) => { handle = run; },
+		onData(data: Buffer) {
+			const lines = (pending + decoder.write(data)).split("\n");
+			pending = lines.pop()!.slice(-64 * 1024);
+			for (const line of lines) {
+				let text = stripVTControlCharacters(line).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+				if (!seenMessage) {
+					const start = text.indexOf("[Message from ");
+					if (start < 0) continue;
+					seenMessage = true;
+					text = text.slice(start);
+				}
+				if (text.trim()) notify(text.slice(0, 16384));
+			}
+		},
+		onStart(run: Observer) {
+			handle = run;
+			void run.done.then((exit) => { if (exit.sessionShutdown) shutdown(); });
+		},
 		onError: (error: Error) => { failure = error; },
 	});
 	if (!handle) throw failure ?? new Error("Enable pi-tiny-monitor >=0.3.0 in this Pi session to spawn agents.");
@@ -38,14 +63,25 @@ export default function piTinyMonitorSub(pi: ExtensionAPI): void {
 	const assignment = worker(pi, () => active.size > 0);
 
 	function notify(content: string) {
-		if (!stopped) pi.sendMessage({ customType: "pi-sub", content, display: true }, { deliverAs: "steer", triggerTurn: true });
+		if (stopped) return;
+		const queued = pending !== undefined;
+		pending ??= [];
+		pending.push({ type: "text", text: content });
+		if (!queued) pi.sendMessage({ customType: "pi-sub", content: pending, display: true }, { deliverAs: "steer", triggerTurn: true });
 	}
+
+	// Coalesce concurrent completions until Pi consumes this steering message.
+	let pending: Array<{ type: "text"; text: string }> | undefined;
+	pi.on("message_start", ({ message }) => {
+		if (message.role === "custom" && message.customType === "pi-sub" && message.content === pending) pending = undefined;
+	});
+	pi.on("agent_settled", (_event, ctx) => { if (ctx.isIdle()) pending = undefined; });
 
 	function inbox(cwd: string) {
 		if (!team || team.closed) {
 			team = new Team();
 			opening = team.open(
-				(argv, env) => observe(pi, cwd, argv, env),
+				(argv, env) => observe(pi, cwd, argv, env, notify, () => { stopped = true; }),
 				(task, terminal, reason) => notify(`[Agent ${task} blocked in ${terminal}] ${reason ?? "Input required"}`),
 			);
 		}
@@ -55,7 +91,7 @@ export default function piTinyMonitorSub(pi: ExtensionAPI): void {
 	// Persist references on the active branch, not tasks, answers, or a map of
 	// live terminals. This also works when spawned through codemode.
 	function lookup(ctx: ExtensionContext, name: string) {
-		for (const entry of ctx.sessionManager.getBranch().reverse()) {
+		for (const entry of ctx.sessionManager.getBranch().toReversed()) {
 			if (entry.type === "custom" && entry.customType === record) {
 				const agent = entry.data as Agent;
 				if (agent.task === name) return agent;
@@ -67,7 +103,7 @@ export default function piTinyMonitorSub(pi: ExtensionAPI): void {
 		const { task } = agent;
 		if (task === "parent" || task === assignment()?.task) throw new Error("Choose a distinct task_name.");
 		if (active.has(task)) throw new Error(`${task} is running. Use send_message to steer it.`);
-		if (active.size >= 16) throw new Error("16 active agents; wait for a result before starting more.");
+		if (active.size >= maxActive) throw new Error(`${maxActive} active agents; wait for a result before starting more.`);
 		signal?.throwIfAborted();
 		active.add(task);
 		try {

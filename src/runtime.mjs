@@ -8,12 +8,13 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { setTimeout as sleep } from "node:timers/promises";
 
 const exec = promisify(execFile);
 const inbox = fileURLToPath(new URL("./inbox.mjs", import.meta.url));
 const extension = fileURLToPath(new URL("./index.ts", import.meta.url));
 
-export function hcEnv() {
+function hcEnv() {
 	// Terminal IDs repeat across cores. Never accidentally address the caller's
 	// socket, identify as a same-numbered worker, or auto-parent across sessions.
 	return {
@@ -30,9 +31,11 @@ async function hc(...args) {
 	} catch (error) {
 		if (error.code === "ENOENT") throw new Error("Install herdr-core (hc) on PATH to use Pi subagents.");
 		// execFile's default error includes argv, possibly a private message.
-		let detail = error.stderr?.trim();
-		try { detail = JSON.parse(detail).error.message; } catch {}
-		throw new Error(`hc ${args[0]}: ${detail || error.code || "failed"}`);
+		const stderr = error.stderr?.trim();
+		let detail;
+		try { detail = JSON.parse(stderr).error; } catch {}
+		const failure = new Error(`hc ${args[0]}: ${detail?.message || stderr || error.code || "failed"}`);
+		throw Object.assign(failure, { detail });
 	}
 }
 
@@ -49,7 +52,24 @@ export async function send(team, from, target, message) {
 		throw new Error("Send plain text up to 8 KiB; use a file for larger messages.");
 	}
 	const parent = target === "parent";
-	await hc("send", ...parent ? [] : ["--if", "working"], parent ? team : address(team, target), `[Message from ${from}] ${message}`);
+	const args = ["send", ...(parent ? [] : ["--if", "working"]), parent ? team : address(team, target), `[Message from ${from}] ${message}`];
+	// Fresh Pi TUIs can keep repainting past HC's first startup grace period.
+	// Retry only when HC explicitly guarantees it has not typed anything.
+	const deadline = Date.now() + 16_000;
+	while (true) {
+		try { await hc(...args); return; }
+		catch (error) {
+			const { kind, message, hint } = error.detail ?? {};
+			if (kind !== "unavailable" || !message?.includes("still starting") || !hint?.includes("nothing was typed") || Date.now() >= deadline) throw error;
+			await sleep(200);
+		}
+	}
+}
+
+function remove(file) {
+	// Do not let a Windows file lock throw out of an event callback.
+	try { rmSync(file, { force: true, recursive: true, maxRetries: 3, retryDelay: 25 }); }
+	catch (error) { console.error(`Pi subagent cleanup: ${error.message}`); }
 }
 
 function newSession(parentSession, cwd) {
@@ -78,7 +98,10 @@ export class Team {
 			const root = await hc("run", "--bg", "--rm", "--name", this.name, "--no-parent",
 				"--", node, inbox, String(process.pid), this.dir);
 			this.root = root.address;
-			if (this.closed) throw new Error("Team closed during startup");
+			if (this.closed) {
+				await hc("kill", this.name).catch(() => {});
+				throw new Error("Team closed during startup");
+			}
 			this.observer = observe(["hc", "attach", "--observe", this.name], hcEnv());
 			this.observer.done.then(() => this.close("Inbox monitor stopped"));
 			const events = spawn("hc", ["events", "--children-of", this.root], {
@@ -110,7 +133,7 @@ export class Team {
 					const job = [...this.jobs.values()].find((job) => job.terminal === terminal);
 					if (!job) return;
 					if (type === "status" && data.status?.state === "blocked") onBlocked(job.task, terminal, data.status.message);
-					if (type === "finished" || type === "removed") job.finish(data);
+					if (type === "finished" || type === "removed" || type === "lost") job.finish(data);
 				});
 			});
 			return this;
@@ -123,21 +146,28 @@ export class Team {
 	async run({ task, message, cwd, model, reasoning, tools, session, parent, command, profile, signal }) {
 		if (this.closed) throw new Error("Agent team is closed");
 		if (!message.trim()) throw new Error("An assignment is required.");
+		if (session && !existsSync(session)) throw new Error(`Saved child session not found: ${session}`);
 		signal?.throwIfAborted();
 		const name = address(this.name, task);
 		if (this.jobs.has(name)) throw new Error(`${task} is already running`);
 		cwd = realpathSync(cwd);
 		const file = join(this.dir, randomUUID());
 		const request = { task, message, team: this.name, hcSession: hcEnv().HC_SESSION };
-		writeFileSync(file, JSON.stringify(request), { flag: "wx", mode: 0o600 });
-		const saved = session ?? newSession(parent, cwd);
+		let saved;
+		try {
+			writeFileSync(file, JSON.stringify(request), { flag: "wx", mode: 0o600 });
+			saved = session ?? newSession(parent, cwd);
+		} catch (error) {
+			remove(file);
+			throw error;
+		}
 		const args = [
-			...command, ...profile ? ["--agent-dir", profile] : [],
+			...command, ...(profile ? ["--agent-dir", profile] : []),
 			"-e", extension, "--pi-sub-job", file, "--no-approve",
-			...saved ? ["--session", saved] : ["--no-session"],
-			...model ? ["--model", model] : [],
-			...reasoning ? ["--thinking", reasoning] : [],
-			...tools !== undefined ? ["--tools", tools] : [],
+			...(saved ? ["--session", saved] : ["--no-session"]),
+			...(model ? ["--model", model] : []),
+			...(reasoning ? ["--thinking", reasoning] : []),
+			...(tools !== undefined ? ["--tools", tools] : []),
 			"Pi subagent assignment",
 		];
 		// Neither prompts nor answers go through the terminal's rendered scrollback,
@@ -145,7 +175,8 @@ export class Team {
 		let finish;
 		const result = new Promise((resolve) => {
 			finish = (exit, error) => {
-				if (!this.jobs.delete(name)) return;
+				if (this.jobs.get(name) !== job) return;
+				this.jobs.delete(name);
 				clearTimeout(startup);
 				try {
 					if (error) resolve({ error });
@@ -154,15 +185,15 @@ export class Team {
 				} catch (e) {
 					resolve({ error: `Could not read worker result: ${e.message}` });
 				} finally {
-					rmSync(file, { force: true });
-					rmSync(file + ".answer", { force: true });
+					remove(file);
+					remove(file + ".answer");
 				}
 			};
 		});
 		const startup = setTimeout(() => {
 			if (existsSync(file)) {
-				void hc("kill", name).catch(() => {});
-				finish({}, "Pi did not accept the task within 90 seconds. Check the worker profile and model.");
+				finish({}, "Pi did not start within 90 seconds. Check the worker profile, credentials and model.");
+				void hc("kill", job.terminal ?? name).catch(() => {});
 			}
 		}, 90_000);
 		const job = { task, finish };
@@ -177,13 +208,16 @@ export class Team {
 		} catch (error) {
 			await hc("kill", name).catch(() => {});
 			finish({}, "Launch failed");
-			if (!session && saved && !job.terminal) rmSync(saved, { force: true });
+			if (!session && saved && !job.terminal) remove(saved);
 			throw error;
 		}
 	}
 
-	async close(reason = "Team stopped") {
-		if (this.closed) return;
+	close(reason = "Team stopped") {
+		return this.closing ??= this.shutdown(reason);
+	}
+
+	async shutdown(reason) {
 		this.closed = true;
 		for (const job of this.jobs.values()) job.finish({}, reason);
 		this.events?.kill();
@@ -191,6 +225,6 @@ export class Team {
 			this.observer?.stop(),
 			this.root ? hc("kill", this.name) : undefined,
 		]);
-		rmSync(this.dir, { recursive: true, force: true });
+		remove(this.dir);
 	}
 }

@@ -21,10 +21,14 @@ export function worker(pi: ExtensionAPI, hasChildren: () => boolean) {
 		if (!assignment || !file || accepted) return;
 		const { task, message } = assignment;
 		accepted = true;
-		rmSync(file);
 		return { action: "transform", images: event.images, text: `You are subagent "${task}". Your final answer goes to your parent.\n\n<parent_task>\n${message}\n</parent_task>` };
 	});
-	pi.on("agent_start", () => { last = undefined; });
+	pi.on("agent_start", () => {
+		// Input precedes model/auth preflight. Leave the startup timeout armed
+		// until Pi actually starts working, not just when it reads the prompt.
+		if (accepted && file) rmSync(file, { force: true });
+		last = undefined;
+	});
 	pi.on("message_end", ({ message }) => {
 		if (!accepted || message.role !== "assistant") return;
 		const text = message.content.filter(part => part.type === "text").map(part => part.text).join("\n");
