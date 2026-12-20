@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.4.1]
+
+- Keep HC attach and detach notices out of agent messages and workflow output. Stopping an inbox after a conversation no longer wakes the parent with a spurious message. Multiline messages still pass through.
+
 ## [0.4.0]
 
 - Replace the `pi-sub` launcher with `spawn_agent`, `send_message` and `followup_task`. Requires `pi-tiny-monitor` 0.3.0 or newer and Herdr Core (`hc`).

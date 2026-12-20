@@ -1,6 +1,6 @@
 {
   "name": "pi-tiny-monitor-sub",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Fresh Pi subagents, messaging and workflows on Herdr Core and pi-tiny-monitor",
   "type": "module",
   "keywords": ["pi-package"],
