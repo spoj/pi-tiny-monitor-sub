@@ -92,12 +92,12 @@ describe("Pi subagent tools", () => {
 		expect(pi.sendMessage).toHaveBeenCalledTimes(1);
 	});
 
-	it("ignores the observer's startup screen and survives a burst split across UTF-8 chunks", async () => {
+	it("ignores HC chatter before and after real inbox lines, even across UTF-8 chunks", async () => {
 		fakeTeam();
 		const { call, pi, emit } = setup();
 		await call("spawn_agent", first);
 		const { onData } = pi.events.emit.mock.calls[0][1];
-		const payload = Buffer.from("\x1b[!p\x1b[=0;1u[Message from alpha] 你好\r\n" + "line\n".repeat(550));
+		const payload = Buffer.from("\x1b[!p\x1b[=0;1u[pi-inbox][Message from alpha] 你好\r\n" + "[pi-inbox]line\n".repeat(550));
 		onData(payload.subarray(0, payload.indexOf("好") + 1));
 		onData(payload.subarray(payload.indexOf("好") + 1));
 		expect(pi.sendMessage).toHaveBeenCalledOnce();
@@ -105,8 +105,12 @@ describe("Pi subagent tools", () => {
 		expect(content).toHaveLength(551);
 		expect(content[0].text).toBe("[Message from alpha] 你好");
 		emit("message_start", { message: { role: "custom", customType: "pi-sub", content } });
-		onData(Buffer.from("[Message from alpha] still here\n"));
+		onData(Buffer.from("\x1b[0m[detached from inbox-abc]\r\n[terminal exited]\n"));
+		expect(pi.sendMessage).toHaveBeenCalledOnce();
+		onData(Buffer.from("[pi-inbox][Message from alpha] still here\n[pi-inbox][detached from inbox-abc]\n"));
 		expect(pi.sendMessage).toHaveBeenCalledTimes(2);
+		expect(pi.sendMessage.mock.calls[1][0].content.map((item: { text: string }) => item.text))
+			.toEqual(["[Message from alpha] still here", "[detached from inbox-abc]"]);
 		await emit("session_shutdown");
 	});
 

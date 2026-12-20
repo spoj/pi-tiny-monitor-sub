@@ -1,9 +1,8 @@
 import { resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { stripVTControlCharacters } from "node:util";
 import { Type } from "typebox";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { send, Team, type Agent, type Observer } from "./runtime.mjs";
+import { inboxLine, send, Team, type Agent, type Observer } from "./runtime.mjs";
 import { worker } from "./worker.ts";
 
 const record = "pi-tiny-monitor-sub:agent";
@@ -25,7 +24,6 @@ function observe(pi: ExtensionAPI, cwd: string, argv: string[], env: NodeJS.Proc
 	// lines directly: a burst must not permanently silence a long-lived inbox.
 	const decoder = new StringDecoder();
 	let pending = "";
-	let seenMessage = false;
 	let handle: Observer | undefined;
 	let failure: Error | undefined;
 	pi.events.emit("pi-tiny-monitor:run", {
@@ -34,13 +32,7 @@ function observe(pi: ExtensionAPI, cwd: string, argv: string[], env: NodeJS.Proc
 			const lines = (pending + decoder.write(data)).split("\n");
 			pending = lines.pop()!.slice(-64 * 1024);
 			for (const line of lines) {
-				let text = stripVTControlCharacters(line).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
-				if (!seenMessage) {
-					const start = text.indexOf("[Message from ");
-					if (start < 0) continue;
-					seenMessage = true;
-					text = text.slice(start);
-				}
+				const text = inboxLine(line);
 				if (text.trim()) notify(text.slice(0, 16384));
 			}
 		},

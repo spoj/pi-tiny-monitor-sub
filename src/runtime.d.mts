@@ -5,6 +5,7 @@ export type Outcome = { answer: string; error?: never } | { error: string; answe
 type Launch = Agent & {
 	message: string; tools?: string; command: string[]; profile?: string; parent?: string; signal?: AbortSignal;
 };
+export function inboxLine(line: string): string;
 export function send(team: string | undefined, from: string, target: string, message: string): Promise<void>;
 export class Team {
 	name: string;

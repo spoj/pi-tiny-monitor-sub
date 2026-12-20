@@ -7,12 +7,21 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { promisify, stripVTControlCharacters } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const exec = promisify(execFile);
 const inbox = fileURLToPath(new URL("./inbox.mjs", import.meta.url));
 const extension = fileURLToPath(new URL("./index.ts", import.meta.url));
+
+// HC mixes terminal output and attach/detach notices. Only the inbox marks
+// its lines, including continuations of a multiline message.
+const inboxPrefix = "[pi-inbox]";
+export function inboxLine(line) {
+	const start = line.indexOf(inboxPrefix);
+	if (start < 0) return "";
+	return stripVTControlCharacters(line.slice(start + inboxPrefix.length)).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+}
 
 function hcEnv() {
 	// Terminal IDs repeat across cores. Never accidentally address the caller's
@@ -96,7 +105,7 @@ export class Team {
 		try {
 			const node = process.versions.bun ? "node" : process.execPath;
 			const root = await hc("run", "--bg", "--rm", "--name", this.name, "--no-parent",
-				"--", node, inbox, String(process.pid), this.dir);
+				"--", node, inbox, String(process.pid), this.dir, inboxPrefix);
 			this.root = root.address;
 			if (this.closed) {
 				await hc("kill", this.name).catch(() => {});

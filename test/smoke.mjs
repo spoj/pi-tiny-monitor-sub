@@ -67,11 +67,13 @@ const server = createServer(async (req, res) => {
 			if (!history.includes("call_")) tool("send_message", { target: "beta", message: "FROM-SIBLING" });
 			else delta.content = "SENDER-FINISHED: " + messages.at(-1).content;
 		} else if (text.includes("SECOND")) delta.content = "RETURN:" + (text.includes("FIRST") ? "retained" : "forgot");
-		else if (!history.includes("call_") && text.includes("FIRST")) tool("send_message", { target: "parent", message: "HELLO-FROM-ALPHA" });
+		else if (!history.includes("call_") && text.includes("FIRST")) tool("send_message", { target: "parent", message: "HELLO-FROM-ALPHA\nsecond line 你好" });
 		else delta.content = "RESULT-" + (text.includes("FIRST") ? "ALPHA" : "BETA");
 	} else if (messages.at(-1)?.role === "user") {
 		if (text.endsWith("PARENT-SECRET")) {
 			tool("spawn_agent", { task_name: "alpha", message: "FIRST", model: "local/fixture" });
+		} else if (text.endsWith("STOP-INBOX")) {
+			tool("monitor_stop", { id: logs.find(e => e.type === "tool_execution_end" && e.toolName === "spawn_agent").result.details.monitor });
 		} else if (text.endsWith("CONTINUE")) {
 			tool("followup_task", { target: "alpha", message: "SECOND" });
 		} else if (text.endsWith("PARALLEL")) {
@@ -139,7 +141,7 @@ try {
 	start();
 	prompt("PARENT-SECRET");
 	await until(() => received("RESULT-ALPHA"), "worker result");
-	await until(() => received("HELLO-FROM-ALPHA"), "agent message");
+	await until(() => received("HELLO-FROM-ALPHA") && received("second line 你好"), "multiline agent message");
 	assert.equal(list(env.HC_SESSION).length, 0);
 	assert(requests.some(r => r.asWorker));
 	assert(!requests.filter(r => r.asWorker).some(r => JSON.stringify(r).includes("PARENT-SECRET")));
@@ -147,6 +149,10 @@ try {
 	const data = logs.find(e => e.type === "tool_execution_end" && e.toolName === "spawn_agent").result.details;
 	const header = JSON.parse(readFileSync(data.session, "utf8").split("\n")[0]);
 	assert(existsSync(header.parentSession));
+	prompt("STOP-INBOX");
+	await until(() => logs.some(e => e.type === "tool_execution_end" && e.toolName === "monitor_stop" && !e.isError), "inbox stop");
+	await until(() => logs.at(-1)?.type === "agent_settled", "inbox stop settled");
+	assert(!received("[detached from") && !received("[pi-inbox]"), "HC observer output leaked into the agent");
 	await stop();
 	await until(() => !list().length, "normal shutdown");
 	start("--session", header.parentSession);
@@ -177,7 +183,7 @@ try {
 	await until(() => requests.some(r => r.asWorker && JSON.stringify(r).includes("HANG")), "crash fixture started");
 	await stop(true);
 	await until(() => !list().length, "crash cleanup", 5000);
-	console.log("PASS: fresh context, HC messaging, saved follow-up, parallel codemode, sibling and parent steering, isolation, cancellation, shutdown and crash cleanup");
+	console.log("PASS: fresh context, multiline HC messaging, quiet inbox stop, saved follow-up, parallel codemode, sibling and parent steering, isolation, cancellation, shutdown and crash cleanup");
 	const count = Number(process.env.PI_SMOKE_SCALE ?? 2);
 	const file = join(root, "workflow.mjs");
 	const helper = pathToFileURL(join(repo, "skills/workflow/wf.mjs")).href;

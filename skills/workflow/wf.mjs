@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { stripVTControlCharacters } from "node:util";
-import { Team } from "../../src/runtime.mjs";
+import { inboxLine, Team } from "../../src/runtime.mjs";
 
 const taskFormatVersion = "task-only-v1"; // Invalidate answers from before the task-only marker.
 
@@ -35,7 +35,7 @@ function observe([command, ...args], env) {
 	// The observer watches the inbox, not worker scrollback. Its text is sent explicitly by workers.
 	for (const [stream, print] of [[child.stdout, console.log], [child.stderr, console.error]]) {
 		createInterface({ input: stream }).on("line", (line) => {
-			const text = plain(line);
+			const text = inboxLine(line);
 			if (text.trim()) print(text);
 		});
 	}

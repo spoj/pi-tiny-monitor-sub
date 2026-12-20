@@ -1,11 +1,12 @@
 // The HC parent of the team's terminals. Echo hc send to a read-only observer.
 // Raw mode avoids terminal echo, line editing and the canonical line length limit.
 import { existsSync, rmSync } from "node:fs";
+import { createInterface } from "node:readline";
 
-const [owner, directory] = process.argv.slice(2);
+const [owner, directory, prefix = ""] = process.argv.slice(2);
 process.stdin.setRawMode(true);
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (text) => process.stdout.write(text.replace(/\r/g, "\n")));
+createInterface({ input: process.stdin, terminal: false, crlfDelay: Infinity })
+	.on("line", (line) => process.stdout.write(prefix + line + "\n"));
 
 // HC outlives a killed Pi (or workflow). Leave the terminal to take down its
 // children even if neither shutdown handlers nor the monitor can run.

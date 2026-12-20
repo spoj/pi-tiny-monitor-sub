@@ -7,9 +7,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
 const workflowModule = fileURLToPath(new URL("../skills/workflow/wf.mjs", import.meta.url));
-const observerScript = `console.log("\x1b[32m[Message from wf-1] hello\x1b[0m");`;
+const observerScript = `console.log("\x1b[32m[pi-inbox][Message from wf-1] hello\x1b[0m"); console.log("[detached from inbox-abc]");`;
 // Stands in for the shared runtime, not Pi or HC. Keep an inbox handle alive until close().
 const mockRuntime = `
+export { inboxLine } from ${JSON.stringify(new URL("../src/runtime.mjs", import.meta.url).href)};
 import { appendFileSync } from "node:fs";
 const log = (event, request) => appendFileSync(process.env.FAKE_LOG, JSON.stringify({ event, request }) + "\\n");
 const fence = (value) => "\\n\`\`\`json\\n" + JSON.stringify(value) + "\\n\`\`\`\\n";
@@ -147,6 +148,8 @@ describe("wf agent()", () => {
 		expect(stdout()).toContain("[wf-1 blocked at t1] Needs input\n");
 		expect(stdout()).toContain("[Message from wf-1] hello\n");
 		expect(stdout()).not.toContain("\x1b");
+		expect(stdout()).not.toContain("detached from");
+		expect(stdout()).not.toContain("[pi-inbox]");
 	});
 
 	it("reopens for a later batch after releasing an idle inbox", () => {
