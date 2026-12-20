@@ -1,101 +1,187 @@
-import { execFileSync } from "node:child_process";
-import { delimiter } from "node:path";
-import { fileURLToPath } from "node:url";
+import { mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import piTinyMonitorSub from "../src/index.ts";
+import extension from "../src/index.ts";
+import { Team, send, type Agent, type Outcome } from "../src/runtime.mjs";
 
-const bin = fileURLToPath(new URL("../bin", import.meta.url));
-const keys = ["PATH", "PI_SESSION_FILE", "PI_SUB_COMMAND", "PI_SUB_MODE", "PI_SUB_PARENT_BYTES"];
-const original = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+vi.mock("@earendil-works/pi-coding-agent", () => ({ getAgentDir: () => "/current/profile" }));
 
-function setup(sessionFile: string | undefined) {
-	const pi = { on: vi.fn() };
-	piTinyMonitorSub(pi as never);
-	const handlers = Object.fromEntries(pi.on.mock.calls.map(([name, handler]) => [name, handler]));
-	const ctx = { sessionManager: { getSessionFile: () => sessionFile } };
-	return { start: () => handlers.session_start({}, ctx), shutdown: () => handlers.session_shutdown({}, ctx) };
-}
-
+const original = { ...process.env };
+const tmp: string[] = [];
 afterEach(() => {
-	for (const key of keys) {
+	vi.restoreAllMocks();
+	for (const key of ["PI_SUB_COMMAND", "PI_SESSION_FILE", "PI_SUB_HC_SESSION"]) {
 		if (original[key] === undefined) delete process.env[key];
 		else process.env[key] = original[key];
 	}
+	for (const path of tmp.splice(0)) rmSync(path, { recursive: true, force: true });
 });
 
-describe("monitor-sub extension", () => {
-	it("exposes pi-sub, the session file, and Pi's launch command to child processes until shutdown", () => {
-		delete process.env.PI_SESSION_FILE;
-		delete process.env.PI_SUB_COMMAND;
-		const session = setup("/tmp/sessions/parent.jsonl");
-		session.start();
-		expect(process.env.PATH).toBe(`${bin}${delimiter}${original.PATH}`);
-		expect(process.env.PI_SESSION_FILE).toBe("/tmp/sessions/parent.jsonl");
+type Handler = (...args: any[]) => any;
+function setup({ session = "/parent.jsonl", mode = "tui", request = "", listener = true } = {}) {
+	const handlers: Record<string, Handler[]> = {};
+	const tools: Record<string, any> = {};
+	const entries: any[] = [];
+	const stop = vi.fn();
+	const ctx = {
+		mode, cwd: resolve("work"),
+		sessionManager: { getBranch: () => entries.slice(), getSessionFile: () => session || undefined },
+		shutdown: vi.fn(),
+	};
+	const pi = {
+		events: {
+			emit: vi.fn((_name, options) => {
+				if (listener) options.onStart({ id: "run-1", done: new Promise(() => {}), stop });
+			}),
+		},
+		registerFlag: vi.fn(), getFlag: () => request || undefined,
+		registerTool(tool: any) { tools[tool.name] = tool; },
+		on(name: string, handler: Handler) { (handlers[name] ??= []).push(handler); },
+		appendEntry(customType: string, data: Agent) { entries.push({ type: "custom", customType, data }); },
+		sendMessage: vi.fn(),
+	};
+	extension(pi as never);
+	function emit(event: string, data = {}) { return handlers[event].map(fn => fn(data, ctx)).at(-1); }
+	emit("session_start");
+	const call = (name: string, args: object, signal?: AbortSignal) => tools[name].execute("id", args, signal, undefined, ctx);
+	return { call, ctx, emit, entries, pi, stop, tools };
+}
+
+function fakeTeam() {
+	const work: Array<(result: Outcome) => void> = [];
+	const open = vi.spyOn(Team.prototype, "open").mockImplementation(async function (this: Team, observe) {
+		this.observer = observe(["hc", "attach", "--observe", this.name], { HC_SESSION: "pi-subs" });
+		return this;
+	});
+	const run = vi.spyOn(Team.prototype, "run").mockImplementation(async ({ cwd, parent, session }) => ({
+		terminal: "t" + (work.length + 1), cwd, session: session ?? (parent && "/child.jsonl"),
+		result: new Promise(resolve => { work.push(resolve); }),
+	}));
+	return { run, open, work };
+}
+
+const first = { task_name: "alpha", message: "test", model: "p/m", reasoning_effort: "low", cwd: "child" };
+const more = { target: "alpha", message: "again" };
+
+describe("Pi subagent tools", () => {
+	it("lazily shares the inbox across concurrent calls and stores only child metadata", async () => {
+		const { run, open, work } = fakeTeam();
+		const { call, ctx, emit, entries, pi, stop, tools } = setup();
+		expect(open).not.toHaveBeenCalled();
+		expect(Object.keys(tools)).toEqual(["spawn_agent", "send_message", "followup_task"]);
+		for (const tool of Object.values(tools)) expect(tool.exposure ?? "direct").toBe("direct");
+		const [a, b] = await Promise.all([call("spawn_agent", first), call("spawn_agent", { ...first, task_name: "beta" })]);
+		expect(open).toHaveBeenCalledTimes(1);
+		expect(pi.events.emit).toHaveBeenCalledWith("pi-tiny-monitor:run", expect.objectContaining({ cwd: ctx.cwd }));
+		expect(a.structuredContent).toEqual({ task_name: "alpha", terminal: "t1", monitor: "run-1", session: "/child.jsonl" });
+		expect(b.structuredContent.terminal).toBe("t2");
+		expect(run.mock.calls[0][0]).toMatchObject({ profile: "/current/profile", parent: "/parent.jsonl", message: "test", cwd: resolve("work/child"), reasoning: "low" });
+		expect(entries[0].data).not.toHaveProperty("message");
+		await expect(call("followup_task", more)).rejects.toThrow(/running/);
+		work[0]({ answer: "done" });
+		await Promise.resolve();
+		expect(pi.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ content: "[Agent alpha completed]\ndone" }), { deliverAs: "steer", triggerTurn: true });
+		await call("followup_task", more);
+		expect(run.mock.calls[2][0]).toMatchObject({ task: "alpha", message: "again", session: "/child.jsonl", model: "p/m" });
+		expect(entries).toHaveLength(2);
+		await emit("session_shutdown");
+		expect(stop).toHaveBeenCalledOnce();
+		work[1]({ error: "late" });
+		await Promise.resolve();
+		expect(pi.sendMessage).toHaveBeenCalledTimes(1);
+	});
+
+	it("rejects duplicate names, an unavailable target, and aborted launches", async () => {
+		const { run } = fakeTeam();
+		const { call, emit } = setup();
+		await Promise.all([
+			call("spawn_agent", first),
+			expect(call("spawn_agent", first)).rejects.toThrow(/running/),
+		]);
+		await expect(call("spawn_agent", first)).rejects.toThrow(/exists/);
+		await expect(call("spawn_agent", { ...first, task_name: "parent" })).rejects.toThrow(/distinct/);
+		await expect(call("send_message", { ...more, target: "other" })).rejects.toThrow(/No running/);
+		await expect(call("spawn_agent", { ...first, task_name: "gamma" }, AbortSignal.abort())).rejects.toThrow();
+		expect(run).toHaveBeenCalledOnce();
+		await emit("session_shutdown");
+	});
+
+	it("does not turn unsaved sessions into saved children, and restores the outer environment", async () => {
+		const { run } = fakeTeam();
+		process.env.PI_SESSION_FILE = "/outer.jsonl";
+		const { call, emit, entries } = setup({ session: "" });
+		expect(process.env.PI_SESSION_FILE).toBeUndefined();
 		expect(JSON.parse(process.env.PI_SUB_COMMAND!)).toEqual([process.execPath, ...process.execArgv, process.argv[1]]);
-		session.shutdown();
-		expect(process.env.PATH).toBe(original.PATH);
-		expect(process.env.PI_SESSION_FILE).toBeUndefined();
-		expect(process.env.PI_SUB_COMMAND).toBeUndefined();
+		const result = await call("spawn_agent", first);
+		expect(result.structuredContent).not.toHaveProperty("session");
+		expect(run.mock.calls[0][0].parent).toBeUndefined();
+		expect(entries).toHaveLength(0);
+		await expect(call("followup_task", more)).rejects.toThrow(/saved/);
+		await emit("session_shutdown");
+		expect(process.env.PI_SESSION_FILE).toBe("/outer.jsonl");
 	});
 
-	it.each(["/$bunfs/root/pi", "B:/~BUN/root/pi.exe", "B:\\~BUN\\root\\pi.exe"])("launches a Bun-compiled Pi without its embedded entry %s", (entry) => {
-		const script = process.argv[1];
-		process.argv[1] = entry;
-		const session = setup("/tmp/sessions/parent.jsonl");
-		session.start();
-		process.argv[1] = script;
-		expect(JSON.parse(process.env.PI_SUB_COMMAND!)).toEqual([process.execPath, ...process.execArgv]);
-		session.shutdown();
+	it.each(["print", "json"])("never registers background tools in %s mode", (mode) => {
+		expect(setup({ mode }).tools).toEqual({});
 	});
 
-	it("marks only the first child input, including piped tasks, and keeps its images", () => {
-		process.env.PI_SUB_MODE = "fresh";
-		process.env.PI_SUB_PARENT_BYTES = "123";
-		const pi = { on: vi.fn() };
-		piTinyMonitorSub(pi as never);
-		const { input } = Object.fromEntries(pi.on.mock.calls);
-		const ctx = { sessionManager: { getHeader: () => ({}), getSessionFile: () => undefined } };
-		const event = { text: "review", images: [{ type: "image", data: "test" }] };
-		expect(input(event, ctx)).toEqual({ action: "transform", text: expect.stringContaining("<parent_task>\nreview\n</parent_task>"), images: event.images });
-		expect(input(event, ctx)).toBeUndefined();
-		expect(process.env.PI_SUB_MODE).toBeUndefined();
-		expect(process.env.PI_SUB_PARENT_BYTES).toBeUndefined();
+	it("explains a missing monitor before launching any worker", async () => {
+		const { run } = fakeTeam();
+		const { call, emit } = setup({ listener: false });
+		await expect(call("spawn_agent", first)).rejects.toThrow(/pi-tiny-monitor/);
+		expect(run).not.toHaveBeenCalled();
+		await emit("session_shutdown");
 	});
 
-	it("follows a replacement session", () => {
-		const first = setup("/tmp/sessions/first.jsonl");
-		first.start();
-		first.shutdown();
-		const second = setup("/tmp/sessions/second.jsonl");
-		second.start();
-		expect(process.env.PI_SESSION_FILE).toBe("/tmp/sessions/second.jsonl");
-		expect(process.env.PATH?.split(delimiter).filter((entry) => entry === bin)).toHaveLength(1);
+	it("bounds active terminals even when launched concurrently", async () => {
+		const { run } = fakeTeam();
+		const { call, emit } = setup();
+		const results = await Promise.allSettled(Array.from({ length: 30 }, (_, i) => call("spawn_agent", { ...first, task_name: "a" + i })));
+		expect(results.filter(r => r.status === "fulfilled")).toHaveLength(16);
+		expect(run).toHaveBeenCalledTimes(16);
+		await emit("session_shutdown");
+	});
+});
+
+describe("worker", () => {
+	function start() {
+		const dir = mkdtempSync(join(tmpdir(), "worker-"));
+		tmp.push(dir);
+		const file = join(dir, "request");
+		writeFileSync(file, JSON.stringify({ message: "study the code", task: "alpha", team: "inbox-X", hcSession: "test" }));
+		const h = setup({ request: file });
+		const prompt = h.emit("input", { text: "Pi subagent assignment" });
+		return { ...h, file, prompt };
+	}
+
+	it("accepts a single fresh assignment, ignores intermediate stops and returns only the final text", async () => {
+		const { file, prompt, ctx, emit } = start();
+		expect(prompt.text).toMatch(/<parent_task>\nstudy the code\n<\/parent_task>/);
+		expect(existsSync(file)).toBe(false);
+		expect(emit("input", { text: "steer" })).toBeUndefined();
+		const message = { role: "assistant", content: [{ type: "text", text: "partial" }] };
+		emit("message_end", { message });
+		expect(ctx.shutdown).not.toHaveBeenCalled();
+		emit("message_end", { message: { ...message, content: [{ type: "thinking", thinking: "hidden" }, { type: "text", text: "final" }] } });
+		emit("agent_settled", { aborted: false });
+		expect(JSON.parse(readFileSync(file + ".answer", "utf8"))).toEqual({ answer: "final" });
+		expect(ctx.shutdown).toHaveBeenCalledOnce();
+		await emit("session_shutdown");
 	});
 
-	it("does not accumulate bin directories in nested sessions", () => {
-		const inherited = ["other", bin, bin].join(delimiter);
-		process.env.PATH = inherited;
-		const child = setup("/tmp/sessions/child.jsonl");
-		child.start();
-		expect(process.env.PATH).toBe([bin, "other"].join(delimiter));
-		child.shutdown();
-		expect(process.env.PATH).toBe(inherited);
+	it.each([true, false])("reports interruption or provider failure, not a successful answer (aborted=%s)", async aborted => {
+		const { file, emit } = start();
+		emit("message_end", { message: { role: "assistant", stopReason: "error", errorMessage: "bad model", content: [] } });
+		emit("agent_settled", { aborted });
+		expect(JSON.parse(readFileSync(file + ".answer", "utf8"))).toEqual({ error: aborted ? "Interrupted" : "bad model" });
+		await emit("session_shutdown");
 	});
 
-	it("keeps children ephemeral when the session is not saved", () => {
-		process.env.PI_SESSION_FILE = "/tmp/sessions/outer.jsonl";
-		const session = setup(undefined);
-		session.start();
-		expect(process.env.PI_SESSION_FILE).toBeUndefined();
-		expect(JSON.parse(process.env.PI_SUB_COMMAND!).at(-1)).toBe("--no-session");
-		session.shutdown();
-		expect(process.env.PI_SESSION_FILE).toBe("/tmp/sessions/outer.jsonl");
-	});
-
-	it.skipIf(process.platform === "win32")("lets a child shell find pi-sub", () => {
-		const session = setup("/tmp/sessions/parent.jsonl");
-		session.start();
-		const output = execFileSync("sh", ["-c", "command -v pi-sub; printf %s \"$PI_SESSION_FILE\""], { encoding: "utf8" });
-		expect(output).toBe(`${bin}/pi-sub\n/tmp/sessions/parent.jsonl`);
+	it("does not send raw controls, giant messages or messages to itself", async () => {
+		for (const text of ["\x1b[200~", "x".repeat(8193), "   "]) {
+			await expect(send("inbox", "a", "parent", text)).rejects.toThrow();
+		}
+		await expect(send("inbox", "a", "a", "hello")).rejects.toThrow();
 	});
 });
