@@ -2,9 +2,10 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { createInterface } from "node:readline";
+import { stripVTControlCharacters } from "node:util";
+import { Team } from "../../src/runtime.mjs";
 
-const piSub = fileURLToPath(new URL("../../bin/pi-sub.mjs", import.meta.url));
 const taskFormatVersion = "task-only-v1"; // Invalidate answers from before the task-only marker.
 
 function positiveLimit(name, fallback) {
@@ -18,15 +19,72 @@ const cap = positiveLimit("WF_MAX_AGENTS", 100);
 const outDir = join(dirname(process.argv[1]), "out");
 mkdirSync(outDir, { recursive: true });
 const copies = new Map();
-const children = new Set();
 const waiting = [];
 let active = 0;
 let started = 0;
+let batch;
+let closing;
+let stopping = false;
 
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => process.exit(1));
-process.on("exit", () => {
-	for (const child of children) child.kill("SIGTERM");
-});
+function plain(text) {
+	return stripVTControlCharacters(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+}
+
+function observe([command, ...args], env) {
+	const child = spawn(command, args, { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+	// The observer watches the inbox, not worker scrollback. Its text is sent explicitly by workers.
+	for (const [stream, print] of [[child.stdout, console.log], [child.stderr, console.error]]) {
+		createInterface({ input: stream }).on("line", (line) => {
+			const text = plain(line);
+			if (text.trim()) print(text);
+		});
+	}
+	const done = new Promise((resolve) => {
+		child.on("error", (error) => console.error(`Inbox observer: ${error.message}`));
+		child.once("close", () => resolve());
+	});
+	return { id: `workflow-inbox-${child.pid ?? "failed"}`, done, stop: () => { child.kill(); return done; } };
+}
+
+async function teamForWork() {
+	await closing;
+	if (stopping) throw new Error("Workflow stopped");
+	if (!batch) {
+		const team = new Team();
+		const ready = team.open(observe, (task, terminal, message) => {
+			console.log(`[${task} blocked at ${terminal}]${message ? ` ${plain(message)}` : ""}`);
+		});
+		batch = { team, ready };
+	}
+	await batch.ready;
+	if (stopping) throw new Error("Workflow stopped");
+	return batch.team;
+}
+
+function closeTeam(reason) {
+	if (batch) {
+		const { team } = batch;
+		batch = undefined;
+		closing = team.close(reason);
+	}
+	return closing;
+}
+
+async function stop(error) {
+	if (stopping) return;
+	stopping = true;
+	if (error) console.error(error);
+	try {
+		await closeTeam("Workflow stopped");
+	} finally {
+		process.exit(1);
+	}
+}
+
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => void stop());
+process.on("uncaughtException", (error) => void stop(error));
+// Explicit process.exit() cannot await cleanup. The runtime's inbox also watches its owner PID.
+process.on("exit", () => { void closeTeam("Workflow exited")?.catch(() => {}); });
 
 export async function agent(task, { model, tools, json } = {}) {
 	const n = ++started;
@@ -34,8 +92,9 @@ export async function agent(task, { model, tools, json } = {}) {
 	const prompt = json ? `${task}\n\nEnd your reply with the result as JSON in a \`\`\`json fenced block.` : task;
 	// A workflow can run against several checkouts. Scope both the cache and the queued child to this directory.
 	const cwd = process.cwd();
+	const { PI_CODING_AGENT_DIR: profile, PI_SESSION_FILE: parent, PI_SUB_COMMAND: command } = process.env;
 	const inputs = [taskFormatVersion, prompt, model, tools, cwd];
-	if (process.env.PI_CODING_AGENT_DIR) inputs.push(process.env.PI_CODING_AGENT_DIR);
+	if (profile) inputs.push(profile);
 	const key = createHash("sha256").update(JSON.stringify(inputs)).digest("hex").slice(0, 16);
 	// Identical calls are independent samples, such as votes, so each occurrence keeps its own answer.
 	const copy = (copies.get(key) ?? 0) + 1;
@@ -43,35 +102,22 @@ export async function agent(task, { model, tools, json } = {}) {
 	const file = join(outDir, `${key}-${copy}.md`);
 	const cached = existsSync(file);
 	console.log(`#${n} ${cached ? "cached" : "start"}: ${task.split("\n")[0].slice(0, 80)}`);
+	if (!cached) {
+		if (active < limit) active++;
+		else await new Promise((resolve) => waiting.push(resolve));
+	}
 	try {
-		let answer = "";
+		let answer;
+		const startedAt = Date.now();
 		if (cached) answer = readFileSync(file, "utf8");
 		else {
-			// A finishing agent hands its slot straight to the next waiter, so `active` never exceeds `limit`.
-			if (active < limit) active++;
-			else await new Promise((resolve) => waiting.push(resolve));
-			try {
-				const startedAt = Date.now();
-				// Pi reads piped stdin as the prompt, which keeps long tasks clear of argv limits.
-				const child = spawn(process.execPath, [piSub, "--fresh", "-p", ...(model ? ["--model", model] : []), ...(tools === undefined ? [] : ["--tools", tools])], { cwd });
-				children.add(child);
-				let stderr = "";
-				child.stdout.setEncoding("utf8").on("data", (chunk) => (answer += chunk));
-				child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
-				// Pi can fail before reading a long prompt. Wait for its exit status and stderr rather than reporting EPIPE.
-				let stdinError;
-				const code = await new Promise((resolve, reject) => {
-					child.on("error", reject).on("close", resolve);
-					child.stdin.on("error", (error) => (stdinError = error)).end(prompt);
-				}).finally(() => children.delete(child));
-				if (code !== 0) throw new Error(`exit ${code}: ${stderr.trim().slice(-300)}`);
-				if (stdinError) throw stdinError;
-				console.log(`#${n} done in ${Math.round((Date.now() - startedAt) / 1000)}s: ${file}`);
-			} finally {
-				const next = waiting.shift();
-				if (next) next();
-				else active--;
-			}
+			const argv = JSON.parse(command ?? '["pi"]');
+			const team = await teamForWork();
+			const { result } = await team.run({ task: `wf-${n}`, message: prompt, cwd, model, tools, command: argv, parent, profile });
+			const response = await result;
+			if (response.error !== undefined) throw new Error(response.error);
+			if (response.answer === undefined) throw new Error("Worker ended without an answer");
+			answer = response.answer;
 		}
 		let result = answer.trim();
 		if (json) {
@@ -86,10 +132,18 @@ export async function agent(task, { model, tools, json } = {}) {
 			const pending = `${file}.${process.pid}.tmp`;
 			writeFileSync(pending, answer);
 			renameSync(pending, file);
+			console.log(`#${n} done in ${Math.round((Date.now() - startedAt) / 1000)}s: ${file}`);
 		}
 		return result;
 	} catch (error) {
 		console.log(`#${n} failed: ${error.message}`);
 		throw error;
+	} finally {
+		if (!cached) {
+			// Hand the slot directly to a waiter; close the inbox only when this batch drains.
+			const next = waiting.shift();
+			if (next) next();
+			else if (--active === 0) await closeTeam();
+		}
 	}
 }

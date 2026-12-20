@@ -1,52 +1,100 @@
 import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
-const wf = pathToFileURL(fileURLToPath(new URL("../skills/workflow/wf.mjs", import.meta.url))).href;
-// Stands in for Pi: reads the task from stdin, logs it around a short wait, then answers according to its first word.
-const fakePi = `
+const workflowModule = fileURLToPath(new URL("../skills/workflow/wf.mjs", import.meta.url));
+const observerScript = `console.log("\x1b[32m[Message from wf-1] hello\x1b[0m");`;
+// Stands in for the shared runtime, not Pi or HC. Keep an inbox handle alive until close().
+const mockRuntime = `
 import { appendFileSync } from "node:fs";
-let task = "";
-for await (const chunk of process.stdin.setEncoding("utf8")) task += chunk;
-const [word] = task.split(/\\s/);
-appendFileSync(process.env.FAKE_LOG, JSON.stringify(["start", process.argv.slice(2), task, process.env.PI_SUB_MODE]) + "\\n");
-await new Promise((resolve) => setTimeout(resolve, word === "slow" ? 1000 : 300));
-appendFileSync(process.env.FAKE_LOG, JSON.stringify(["end"]) + "\\n");
-if (word === "fail") {
-	console.error("boom");
-	process.exit(1);
-}
+const log = (event, request) => appendFileSync(process.env.FAKE_LOG, JSON.stringify({ event, request }) + "\\n");
 const fence = (value) => "\\n\`\`\`json\\n" + JSON.stringify(value) + "\\n\`\`\`\\n";
-const answers = {
-	json: "draft" + fence(1) + "final" + fence({ pid: process.pid }),
-	quoted: fence({ quote: "a \`\`\`json\\n block" }) + "Done.",
-	cut: fence({ draft: true }) + "final\\n\`\`\`json\\n{",
-};
-console.log(answers[word] ?? word + " " + process.pid);
+let sequence = 0;
+export class Team {
+	jobs = new Map();
+	async open(observe, onBlocked) {
+		log("open");
+		this.inbox = setInterval(() => {}, 1000);
+		this.onBlocked = onBlocked;
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		if (process.env.FAKE_OBSERVE) {
+			this.observer = observe([process.execPath, "-e", ${JSON.stringify(observerScript)}], process.env);
+			await this.observer.done;
+		}
+		this.ready = true;
+	}
+	async run(request) {
+		if (!this.ready || this.closed) throw new Error("Team is not open");
+		log("start", request);
+		if (process.env.FAKE_LAUNCH_ERROR) throw new Error("startup failed");
+		const { task, message } = request;
+		const [word] = message.split(/\\s/);
+		if (word === "blocked") this.onBlocked(task, "t1", "Needs input");
+		const id = process.pid * 1000 + ++sequence;
+		const answers = {
+			json: "draft" + fence(1) + "final" + fence({ pid: id }),
+			quoted: fence({ quote: "a \`\`\`json\\n block" }) + "Done.",
+			cut: fence({ draft: true }) + "final\\n\`\`\`json\\n{",
+		};
+		const result = new Promise((resolve) => {
+			const timer = setTimeout(() => {
+				this.jobs.delete(timer);
+				log("end");
+				resolve(word === "fail" ? { error: "boom" } : { answer: answers[word] ?? word + " " + id });
+			}, word === "slow" ? 1000 : 40);
+			this.jobs.set(timer, resolve);
+		});
+		return { result, terminal: "t1", session: request.parent ? "child.jsonl" : undefined };
+	}
+	async close() {
+		if (this.closed) return;
+		this.closed = true;
+		log("close");
+		clearInterval(this.inbox);
+		for (const [timer, resolve] of this.jobs) {
+			clearTimeout(timer);
+			resolve({ error: "Team stopped" });
+		}
+		this.jobs.clear();
+		await this.observer?.stop();
+	}
+}
 `;
+
+type Request = { task: string; message: string; cwd: string; model?: string; tools?: string; command: string[]; parent?: string; profile?: string };
+type Entry = { event: "open" | "end" | "close" } | { event: "start"; request: Request };
 let directory: string;
 
 function setup() {
 	directory = mkdtempSync(join(tmpdir(), "wf-"));
-	const pi = join(directory, "pi.mjs");
+	const pkg = join(directory, "package");
+	const wf = join(pkg, "skills", "workflow", "wf.mjs");
+	mkdirSync(join(pkg, "skills", "workflow"), { recursive: true });
+	mkdirSync(join(pkg, "src"));
+	copyFileSync(workflowModule, wf);
+	// Use real source for wf.mjs, with a sibling mock runtime inside the temporary package.
+	writeFileSync(join(pkg, "src", "runtime.mjs"), mockRuntime);
 	const log = join(directory, "log.jsonl");
-	writeFileSync(pi, fakePi);
-	const calls = () => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as [string, string[], string, string | null]);
+	const calls = () => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Entry);
+	const requests = () => calls().flatMap((entry) => entry.event === "start" ? [entry.request] : []);
+	let output = "";
 	return {
 		// Runs the body as a workflow script and returns the JSON its last output line prints.
 		run(body: string, env: Record<string, string> = {}) {
 			writeFileSync(log, "");
-			writeFileSync(join(directory, "workflow.mjs"), `import { agent } from ${JSON.stringify(wf)};\n${body}`);
-			const childEnv: NodeJS.ProcessEnv = { ...process.env, PI_SESSION_FILE: undefined, PI_SUB_MODE: undefined, PI_SUB_COMMAND: JSON.stringify([process.execPath, pi]), FAKE_LOG: log, ...env };
-			const output = execFileSync(process.execPath, [join(directory, "workflow.mjs")], { cwd: directory, encoding: "utf8", env: childEnv, stdio: ["ignore", "pipe", "pipe"], timeout: 30_000 });
+			writeFileSync(join(directory, "workflow.mjs"), `import { agent } from ${JSON.stringify(pathToFileURL(wf).href)};\n${body}`);
+			const childEnv: NodeJS.ProcessEnv = { ...process.env, PI_SESSION_FILE: undefined, PI_SUB_COMMAND: undefined, PI_CODING_AGENT_DIR: undefined, FAKE_LOG: log, ...env };
+			output = execFileSync(process.execPath, [join(directory, "workflow.mjs")], { cwd: directory, encoding: "utf8", env: childEnv, stdio: ["ignore", "pipe", "pipe"], timeout: 5_000 });
 			return JSON.parse(output.trim().split("\n").at(-1)!);
 		},
 		calls,
-		tasks: () => calls().filter(([event]) => event === "start").map(([, , task]) => task),
+		requests,
+		tasks: () => requests().map(({ message }) => message),
+		stdout: () => output,
 	};
 }
 
@@ -58,48 +106,53 @@ afterEach(() => {
 });
 
 describe("wf agent()", () => {
-	it("limits concurrency and runs fresh without a parent, passing model, tools and the unmodified task", () => {
-		const { run, calls } = setup();
+	it("shares an inbox, limits concurrency and passes model, tools and the unmodified task", () => {
+		const { run, calls, requests } = setup();
 		const long = `long ${"x".repeat(200_000)}\r\n --fresh "café" \t\n`;
 		const results = run(settle(`agent("one", { model: "p/m:low", tools: "" }), agent("two"), agent("three"), agent("four"), agent(${JSON.stringify(long)})`), { WF_CONCURRENCY: "2" });
 		expect(results).toEqual(["one", "two", "three", "four", "long"].map((word) => expect.stringMatching(new RegExp(`^${word} \\d+$`))));
 		let running = 0;
 		let peak = 0;
-		const log = calls();
-		for (const [event] of log) peak = Math.max(peak, (running += event === "start" ? 1 : -1));
-		expect(peak).toBeLessThanOrEqual(2);
-		expect(log.some(([, , task]) => task === long)).toBe(true);
-		expect(log.find(([, , task]) => task === "one")).toEqual(["start", ["-p", "--model", "p/m:low", "--tools", ""], "one", "fresh"]);
+		for (const { event } of calls()) peak = Math.max(peak, (running += event === "start" ? 1 : event === "end" ? -1 : 0));
+		expect(peak).toBe(2);
+		expect(calls().map(({ event }) => event).filter((event) => event === "open" || event === "close")).toEqual(["open", "close"]);
+		expect(requests().map(({ task }) => task)).toEqual(["wf-1", "wf-2", "wf-3", "wf-4", "wf-5"]);
+		expect(requests().at(-1)?.message).toBe(long);
+		expect(requests()[0]).toEqual({ task: "wf-1", message: "one", cwd: realpathSync(directory), command: ["pi"], model: "p/m:low", tools: "" });
 	});
 
-	it("keeps a parent link without inheriting conversation and reuses the answer from another parent", () => {
-		const { run, calls } = setup();
-		const [parent, otherParent] = ["first", "second"].map((content) => {
-			const file = join(directory, `${content}.jsonl`);
-			const timestamp = new Date(0).toISOString();
-			const header = { type: "session", version: 3, id: randomUUID(), timestamp, cwd: realpathSync(directory) };
-			const message = { type: "message", id: "a1b2c3d4", parentId: null, timestamp, message: { role: "user", content, timestamp: 0 } };
-			writeFileSync(file, `${JSON.stringify(header)}\n${JSON.stringify(message)}\n`);
-			return file;
-		});
+	it("passes the parent link and profile alongside a task-only prompt, and reuses the answer from another parent", () => {
+		const { run, calls, requests } = setup();
+		const parent = join(directory, "first.jsonl");
+		const otherParent = join(directory, "second.jsonl");
+		writeFileSync(parent, "conversation must not be read by the workflow");
+		const options = { PI_SUB_COMMAND: JSON.stringify(["node", "pi.mjs"]), PI_CODING_AGENT_DIR: "profile" };
 		const body = settle('agent("same")');
-		const first = run(body, { PI_SESSION_FILE: parent, PI_SUB_MODE: "context" });
-		const [, args, task, mode] = calls()[0]!;
-		expect(run(body, { PI_SESSION_FILE: otherParent })).toEqual(first);
+		const first = run(body, { ...options, PI_SESSION_FILE: parent });
+		expect(requests()).toEqual([{ task: "wf-1", message: "same", cwd: realpathSync(directory), command: ["node", "pi.mjs"], profile: "profile", parent }]);
+		expect(run(body, { ...options, PI_SESSION_FILE: otherParent })).toEqual(first);
 		expect(calls()).toEqual([]);
-		expect(args.slice(0, 2)).toEqual(["--session", expect.any(String)]);
-		const entries = readFileSync(args[1]!, "utf8").trim().split("\n").map((line) => JSON.parse(line));
-		expect(entries).toEqual([expect.objectContaining({ type: "session", parentSession: parent })]);
-		expect(task).toBe("same");
-		expect(args.slice(2)).toEqual(["-p"]);
-		expect(mode).toBe("fresh");
 	});
 
-	it("reports the child's error when it exits before reading a large prompt", () => {
-		const { run } = setup();
-		const command = [process.execPath, "-e", 'console.error("startup failed"); process.exitCode = 2;', "--"];
-		const [result] = run(settle('agent("x".repeat(2_000_000))'), { PI_SUB_COMMAND: JSON.stringify(command) });
-		expect(result).toEqual({ error: "exit 2: startup failed" });
+	it("reports a launch failure for a large prompt and still closes the team", () => {
+		const { run, calls } = setup();
+		const [result] = run(settle('agent("x".repeat(2_000_000))'), { FAKE_LAUNCH_ERROR: "1" });
+		expect(result).toEqual({ error: "startup failed" });
+		expect(calls().map(({ event }) => event)).toEqual(["open", "start", "close"]);
+	});
+
+	it("forwards blocked notices and explicit messages without terminal escapes", () => {
+		const { run, stdout } = setup();
+		run(settle('agent("blocked")'), { FAKE_OBSERVE: "1" });
+		expect(stdout()).toContain("[wf-1 blocked at t1] Needs input\n");
+		expect(stdout()).toContain("[Message from wf-1] hello\n");
+		expect(stdout()).not.toContain("\x1b");
+	});
+
+	it("reopens for a later batch after releasing an idle inbox", () => {
+		const { run, calls } = setup();
+		run(`await agent("one"); await agent("two"); console.log("null");`);
+		expect(calls().map(({ event }) => event)).toEqual(["open", "start", "end", "close", "open", "start", "end", "close"]);
 	});
 
 	it("resolves to the answer's final JSON block and rejects failures, other answers, and calls past WF_MAX_AGENTS", () => {
@@ -113,8 +166,16 @@ describe("wf agent()", () => {
 		expect(quoted).toEqual({ quote: "a ```json\n block" });
 		expect(cut).toEqual({ error: expect.stringMatching(/JSON/) });
 		expect(text).toEqual({ error: expect.stringMatching(/JSON/) });
-		expect(fail).toEqual({ error: "exit 1: boom" });
+		expect(fail).toEqual({ error: "boom" });
 		expect(over).toEqual({ error: "WF_MAX_AGENTS (5) reached" });
+	});
+
+	it("includes cached calls in WF_MAX_AGENTS without opening an inbox", () => {
+		const { run, calls } = setup();
+		const body = settle('agent("one"), agent("two")');
+		const first = run(body);
+		expect(run(body, { WF_MAX_AGENTS: "1" })).toEqual([first[0], { error: "WF_MAX_AGENTS (1) reached" }]);
+		expect(calls()).toEqual([]);
 	});
 
 	it("reruns only new, changed, and failed calls, keeping one answer per identical call", () => {
@@ -174,15 +235,14 @@ describe("wf agent()", () => {
 	});
 
 	it.each([["WF_CONCURRENCY", "0"], ["WF_CONCURRENCY", "1.5"], ["WF_MAX_AGENTS", "oops"]])("rejects invalid %s=%s", (name, value) => {
-		const { run, tasks } = setup();
+		const { run, calls } = setup();
 		expect(() => run(settle('agent("one")'), { [name]: value })).toThrow(`${name} must be a positive integer`);
-		expect(tasks()).toEqual([]);
+		expect(calls()).toEqual([]);
 	});
 
-	it("stops in-flight children when the workflow exits early", async () => {
+	it("stops in-flight children when the workflow exits early", () => {
 		const { run, calls } = setup();
-		expect(() => run(`await Promise.all([agent("fail"), agent("slow")]);`)).toThrow();
-		await new Promise((resolve) => setTimeout(resolve, 900));
-		expect(calls().filter(([event]) => event === "end")).toHaveLength(1);
+		expect(() => run(`await Promise.all([agent("fail"), agent("slow")]);`)).toThrow("boom");
+		expect(calls().map(({ event }) => event)).toEqual(["open", "start", "start", "end", "close"]);
 	});
 });
