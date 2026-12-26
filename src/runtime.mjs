@@ -14,13 +14,10 @@ const exec = promisify(execFile);
 const inbox = fileURLToPath(new URL("./inbox.mjs", import.meta.url));
 const extension = fileURLToPath(new URL("./index.ts", import.meta.url));
 
-// HC mixes terminal output and attach/detach notices. Only the inbox marks
-// its lines, including continuations of a multiline message.
 const inboxPrefix = "[pi-inbox]";
-export function inboxLine(line) {
-	const start = line.indexOf(inboxPrefix);
-	if (start < 0) return "";
-	return stripVTControlCharacters(line.slice(start + inboxPrefix.length)).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+
+function plain(line) {
+	return stripVTControlCharacters(line).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
 }
 
 function hcEnv() {
@@ -54,7 +51,7 @@ function address(team, task) {
 	return "pi-" + createHash("sha256").update(JSON.stringify([team, task])).digest("hex").slice(0, 24);
 }
 
-export async function send(team, from, target, message) {
+async function send(team, from, target, message) {
 	if (!team || !message.trim()) throw new Error("A live team and a non-empty message are required.");
 	if (target === from) throw new Error("Cannot send a message to yourself.");
 	if (Buffer.byteLength(message) > 8192 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(message)) {
@@ -93,147 +90,167 @@ function newSession(parentSession, cwd) {
 	return file;
 }
 
-export class Team {
-	name = "inbox-" + randomUUID().slice(0, 18);
-	dir = mkdtempSync(join(tmpdir(), "pi-agents-"));
-	jobs = new Map();
-	closed = false;
+// HC owns worker terminals. Only the shared parent needs a reader for live
+// messages; worker exits and answers never go through that reader.
+function stream(...args) {
+	return spawn("hc", args, { env: hcEnv(), stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+}
 
-	// Wait for the subscription's initial snapshot before launching even the
-	// first worker. A very short-lived terminal can finish before run returns.
-	async open(observe, onBlocked) {
-		try {
-			const node = process.versions.bun ? "node" : process.execPath;
-			const root = await hc("run", "--bg", "--rm", "--name", this.name, "--no-parent",
-				"--", node, inbox, String(process.pid), this.dir, inboxPrefix);
-			this.root = root.address;
-			if (this.closed) {
-				await hc("kill", this.name).catch(() => {});
-				throw new Error("Team closed during startup");
+export class Team {
+	#inbox;
+	#notify;
+
+	constructor(notify) {
+		this.#notify = notify;
+	}
+
+	get size() { return this.#inbox?.jobs.size ?? 0; }
+
+	async send(target, message, self) {
+		if (this.#inbox?.jobs.has(target)) return send(this.#inbox.name, "parent", target, message);
+		if (self) return send(self.team, self.task, target, message);
+		throw new Error(`No running agent named ${target}. Use followup_task for a finished agent.`);
+	}
+
+	async #open(group) {
+		const node = process.versions.bun ? "node" : process.execPath;
+		const root = await hc("run", "--bg", "--rm", "--name", group.name, "--no-parent",
+			"--", node, inbox, String(process.pid), group.dir, inboxPrefix);
+		group.root = root.address;
+		const observer = stream("attach", "--observe", group.name);
+		group.observer = observer;
+		createInterface({ input: observer.stdout }).on("line", line => {
+			// Ignore HC's own attach and detach notices.
+			const start = line.indexOf(inboxPrefix);
+			if (start < 0 || !group.jobs.size) return;
+			const text = plain(line.slice(start + inboxPrefix.length));
+			if (text.trim()) this.#notify(text.slice(0, 16384));
+		});
+		observer.on("error", () => {}).once("close", () => {
+			if (group.jobs.size) this.#notify("Live messages to parent unavailable. Worker results will still arrive.");
+		});
+
+		// Subscribe before launching. A fast worker can exit before hc run returns.
+		const events = stream("events", "--children-of", root.address);
+		group.events = events;
+		const ready = Promise.withResolvers();
+		const failed = () => {
+			const error = "HC event stream closed";
+			ready.reject(new Error(error));
+			for (const job of group.jobs.values()) job.exit.resolve({ error });
+		};
+		events.once("error", failed).once("close", failed);
+		createInterface({ input: events.stdout }).on("line", line => {
+			let event;
+			try { event = JSON.parse(line); } catch { failed(); return; }
+			if (Array.isArray(event.terminals)) return ready.resolve();
+			const { type, data, terminal } = event.params ?? {};
+			for (const job of group.jobs.values()) {
+				if (type === "created" && data.name === job.name) job.terminal = terminal;
+				if (!terminal || job.terminal !== terminal) continue;
+				if (type === "status" && data.status?.state === "blocked") {
+					this.#notify(`[Agent ${job.task} blocked in ${terminal}] ${plain(data.status.message ?? "Input required")}`);
+				}
+				if (type === "finished" || type === "removed" || type === "lost") job.exit.resolve(data);
 			}
-			this.observer = observe(["hc", "attach", "--observe", this.name], hcEnv());
-			this.observer.done.then(() => this.close("Inbox monitor stopped"));
-			const events = spawn("hc", ["events", "--children-of", this.root], {
-				env: hcEnv(), stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
-			});
-			this.events = events;
-			await new Promise((resolve, reject) => {
-				const timer = setTimeout(() => reject(new Error("Timed out subscribing to HC")), 10_000);
-				const failed = () => {
-					clearTimeout(timer);
-					reject(new Error("HC event stream closed"));
-					void this.close("HC event stream closed");
-				};
-				events.once("error", failed).once("close", failed);
-				createInterface({ input: events.stdout }).on("line", (line) => {
-					let event;
-					try { event = JSON.parse(line); } catch { failed(); return; }
-					if (Array.isArray(event.terminals)) {
-						clearTimeout(timer);
-						resolve();
-						return;
-					}
-					const { type, data, terminal } = event.params ?? {};
-					if (type === "created") {
-						const job = this.jobs.get(data.name);
-						if (job) job.terminal = terminal;
-						return;
-					}
-					const job = [...this.jobs.values()].find((job) => job.terminal === terminal);
-					if (!job) return;
-					if (type === "status" && data.status?.state === "blocked") onBlocked(job.task, terminal, data.status.message);
-					if (type === "finished" || type === "removed" || type === "lost") job.finish(data);
-				});
-			});
-			return this;
-		} catch (error) {
-			await this.close("Inbox startup failed");
-			throw error;
-		}
+		});
+		const timer = setTimeout(() => ready.reject(new Error("Timed out subscribing to HC")), 10_000);
+		try { await ready.promise; } finally { clearTimeout(timer); }
 	}
 
 	async run({ task, message, cwd, model, reasoning, tools, session, parent, command, profile, signal }) {
-		if (this.closed) throw new Error("Agent team is closed");
 		if (!message.trim()) throw new Error("An assignment is required.");
 		if (session && !existsSync(session)) throw new Error(`Saved child session not found: ${session}`);
 		signal?.throwIfAborted();
-		const name = address(this.name, task);
-		if (this.jobs.has(name)) throw new Error(`${task} is already running`);
 		cwd = realpathSync(cwd);
-		const file = join(this.dir, randomUUID());
-		const request = { task, message, team: this.name, hcSession: hcEnv().HC_SESSION };
+
+		// Reserve the name before the first await, including during shared startup.
+		const group = this.#inbox ??= {
+			name: "inbox-" + randomUUID().slice(0, 18), dir: mkdtempSync(join(tmpdir(), "pi-agents-")), jobs: new Map(),
+		};
+		if (group.jobs.has(task)) throw new Error(`${task} is running. Use send_message to steer it.`);
+		const name = address(group.name, task);
+		const job = { task, name, exit: Promise.withResolvers() };
+		group.jobs.set(task, job);
+		const file = join(group.dir, randomUUID());
+		job.result = this.#wait(group, job, file);
 		let saved;
 		try {
+			await (group.ready ??= this.#open(group));
+			signal?.throwIfAborted();
+			if (job.stopped) throw new Error("Stopped during startup");
+			const request = { task, message, team: group.name, hcSession: hcEnv().HC_SESSION };
 			writeFileSync(file, JSON.stringify(request), { flag: "wx", mode: 0o600 });
 			saved = session ?? newSession(parent, cwd);
-		} catch (error) {
-			remove(file);
-			throw error;
-		}
-		const args = [
-			...command, ...(profile ? ["--agent-dir", profile] : []),
-			"-e", extension, "--pi-sub-job", file, "--no-approve",
-			...(saved ? ["--session", saved] : ["--no-session"]),
-			...(model ? ["--model", model] : []),
-			...(reasoning ? ["--thinking", reasoning] : []),
-			...(tools !== undefined ? ["--tools", tools] : []),
-			"Pi subagent assignment",
-		];
-		// Neither prompts nor answers go through the terminal's rendered scrollback,
-		// argv limits, the monitor's flood limiter or a shell.
-		let finish;
-		const result = new Promise((resolve) => {
-			finish = (exit, error) => {
-				if (this.jobs.get(name) !== job) return;
-				this.jobs.delete(name);
-				clearTimeout(startup);
-				try {
-					if (error) resolve({ error });
-					else if (existsSync(file + ".answer")) resolve(JSON.parse(readFileSync(file + ".answer", "utf8")));
-					else resolve({ error: `Worker ended without a result (${exit.reason ?? "removed"}, ${exit.signal ? "signal " + exit.signal : "exit " + exit.exit_code}).` });
-				} catch (e) {
-					resolve({ error: `Could not read worker result: ${e.message}` });
-				} finally {
-					remove(file);
-					remove(file + ".answer");
-				}
-			};
-		});
-		const startup = setTimeout(() => {
-			if (existsSync(file)) {
-				finish({}, "Pi did not start within 90 seconds. Check the worker profile, credentials and model.");
-				void hc("kill", job.terminal ?? name).catch(() => {});
-			}
-		}, 90_000);
-		const job = { task, finish };
-		this.jobs.set(name, job);
-		try {
-			const worker = await hc("run", "--bg", "--rm", "--no-notify", "--parent", this.name,
-				"--name", name, "--cwd", cwd, "--", ...args);
+			const worker = await hc("run", "--bg", "--rm", "--no-notify", "--parent", group.name,
+				"--name", name, "--cwd", cwd, "--", ...command, ...(profile ? ["--agent-dir", profile] : []),
+				"-e", extension, "--pi-sub-job", file, "--no-approve",
+				...(saved ? ["--session", saved] : ["--no-session"]),
+				...(model ? ["--model", model] : []),
+				...(reasoning ? ["--thinking", reasoning] : []),
+				...(tools !== undefined ? ["--tools", tools] : []),
+				"Pi subagent assignment");
 			job.terminal = worker.address;
 			signal?.throwIfAborted();
-			if (this.closed) throw new Error("Team closed during launch");
-			return { terminal: worker.address, session: saved, cwd, result };
+			if (job.stopped) throw new Error("Stopped during launch");
+			return { terminal: worker.address, session: saved, cwd, result: job.result };
 		} catch (error) {
-			await hc("kill", name).catch(() => {});
-			finish({}, "Launch failed");
+			if (job.terminal || existsSync(file)) await hc("kill", job.terminal ?? name).catch(() => {});
 			if (!session && saved && !job.terminal) remove(saved);
+			job.exit.resolve({ error: "Launch failed" });
+			await job.result;
 			throw error;
 		}
 	}
 
-	close(reason = "Team stopped") {
-		return this.closing ??= this.shutdown(reason);
+	async #wait(group, job, file) {
+		const startup = setTimeout(() => {
+			if (!existsSync(file)) return;
+			job.exit.resolve({ error: "Pi did not start within 90 seconds. Check the worker profile, credentials and model." });
+			void hc("kill", job.terminal ?? job.name).catch(() => {});
+		}, 90_000);
+		try {
+			const exit = await job.exit.promise;
+			if (job.stopped) return;
+			if (exit.error) return { error: exit.error };
+			if (existsSync(file + ".answer")) return JSON.parse(readFileSync(file + ".answer", "utf8"));
+			const status = exit.signal ? "signal " + exit.signal : "exit " + exit.exit_code;
+			return { error: `Worker ended without a result (${exit.reason ?? "removed"}, ${status}).` };
+		} catch (error) {
+			return { error: `Could not read worker result: ${error.message}` };
+		} finally {
+			clearTimeout(startup);
+			remove(file);
+			remove(file + ".answer");
+			group.jobs.delete(job.task);
+			if (!group.jobs.size) {
+				this.#inbox = undefined;
+				group.events?.kill();
+				group.observer?.kill();
+				remove(group.dir);
+				if (group.root) void hc("kill", group.root).catch(() => {});
+			}
+		}
 	}
 
-	async shutdown(reason) {
-		this.closed = true;
-		for (const job of this.jobs.values()) job.finish({}, reason);
-		this.events?.kill();
-		await Promise.allSettled([
-			this.observer?.stop(),
-			this.root ? hc("kill", this.name) : undefined,
-		]);
-		remove(this.dir);
+	async stop(target) {
+		const jobs = this.#inbox?.jobs;
+		if (target !== undefined && !jobs?.has(target)) throw new Error(`No running agent named ${target}.`);
+		if (!jobs) return;
+		const selected = target === undefined ? [...jobs.values()] : [jobs.get(target)];
+		await Promise.all(selected.map(async job => {
+			job.stopped = true;
+			if (job.terminal) {
+				try { await hc("kill", job.terminal); }
+				catch (error) {
+					if (jobs.get(job.task) === job) {
+						job.stopped = false;
+						throw error;
+					}
+				}
+				job.exit.resolve({});
+			}
+			await job.result;
+		}));
 	}
 }

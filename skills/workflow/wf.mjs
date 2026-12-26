@@ -1,10 +1,7 @@
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { createInterface } from "node:readline";
-import { stripVTControlCharacters } from "node:util";
-import { inboxLine, Team } from "../../src/runtime.mjs";
+import { Team } from "../../src/runtime.mjs";
 
 const taskFormatVersion = "task-only-v1"; // Invalidate answers from before the task-only marker.
 
@@ -22,60 +19,15 @@ const copies = new Map();
 const waiting = [];
 let active = 0;
 let started = 0;
-let batch;
-let closing;
+const team = new Team(console.log);
 let stopping = false;
-
-function plain(text) {
-	return stripVTControlCharacters(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
-}
-
-function observe([command, ...args], env) {
-	const child = spawn(command, args, { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-	// The observer watches the inbox, not worker scrollback. Its text is sent explicitly by workers.
-	for (const [stream, print] of [[child.stdout, console.log], [child.stderr, console.error]]) {
-		createInterface({ input: stream }).on("line", (line) => {
-			const text = inboxLine(line);
-			if (text.trim()) print(text);
-		});
-	}
-	const done = new Promise((resolve) => {
-		child.on("error", (error) => console.error(`Inbox observer: ${error.message}`));
-		child.once("close", () => resolve());
-	});
-	return { id: `workflow-inbox-${child.pid ?? "failed"}`, done, stop: () => { child.kill(); return done; } };
-}
-
-async function teamForWork() {
-	await closing;
-	if (stopping) throw new Error("Workflow stopped");
-	if (!batch) {
-		const team = new Team();
-		const ready = team.open(observe, (task, terminal, message) => {
-			console.log(`[${task} blocked at ${terminal}]${message ? ` ${plain(message)}` : ""}`);
-		});
-		batch = { team, ready };
-	}
-	await batch.ready;
-	if (stopping) throw new Error("Workflow stopped");
-	return batch.team;
-}
-
-function closeTeam(reason) {
-	if (batch) {
-		const { team } = batch;
-		batch = undefined;
-		closing = team.close(reason);
-	}
-	return closing;
-}
 
 async function stop(error) {
 	if (stopping) return;
 	stopping = true;
 	if (error) console.error(error);
 	try {
-		await closeTeam("Workflow stopped");
+		await team.stop();
 	} finally {
 		process.exit(1);
 	}
@@ -83,8 +35,6 @@ async function stop(error) {
 
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => void stop());
 process.on("uncaughtException", (error) => void stop(error));
-// Explicit process.exit() cannot await cleanup. The runtime's inbox also watches its owner PID.
-process.on("exit", () => { void closeTeam("Workflow exited")?.catch(() => {}); });
 
 export async function agent(task, { model, tools, json } = {}) {
 	const n = ++started;
@@ -111,12 +61,12 @@ export async function agent(task, { model, tools, json } = {}) {
 		const startedAt = Date.now();
 		if (cached) answer = readFileSync(file, "utf8");
 		else {
+			if (stopping) throw new Error("Workflow stopped");
 			const argv = JSON.parse(command ?? '["pi"]');
-			const team = await teamForWork();
 			const { result } = await team.run({ task: `wf-${n}`, message: prompt, cwd, model, tools, command: argv, parent, profile });
 			const response = await result;
+			if (!response) throw new Error("Workflow stopped");
 			if (response.error !== undefined) throw new Error(response.error);
-			if (response.answer === undefined) throw new Error("Worker ended without an answer");
 			answer = response.answer;
 		}
 		let result = answer.trim();
@@ -140,10 +90,9 @@ export async function agent(task, { model, tools, json } = {}) {
 		throw error;
 	} finally {
 		if (!cached) {
-			// Hand the slot directly to a waiter; close the inbox only when this batch drains.
 			const next = waiting.shift();
 			if (next) next();
-			else if (--active === 0) await closeTeam();
+			else active--;
 		}
 	}
 }

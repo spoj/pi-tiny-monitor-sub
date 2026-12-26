@@ -7,34 +7,21 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
 const workflowModule = fileURLToPath(new URL("../skills/workflow/wf.mjs", import.meta.url));
-const observerScript = `console.log("\x1b[32m[pi-inbox][Message from wf-1] hello\x1b[0m"); console.log("[detached from inbox-abc]");`;
-// Stands in for the shared runtime, not Pi or HC. Keep an inbox handle alive until close().
+// The workflow sees tasks and notices. The shared runtime owns HC and its lifetime.
 const mockRuntime = `
-export { inboxLine } from ${JSON.stringify(new URL("../src/runtime.mjs", import.meta.url).href)};
 import { appendFileSync } from "node:fs";
 const log = (event, request) => appendFileSync(process.env.FAKE_LOG, JSON.stringify({ event, request }) + "\\n");
 const fence = (value) => "\\n\`\`\`json\\n" + JSON.stringify(value) + "\\n\`\`\`\\n";
 let sequence = 0;
 export class Team {
 	jobs = new Map();
-	async open(observe, onBlocked) {
-		log("open");
-		this.inbox = setInterval(() => {}, 1000);
-		this.onBlocked = onBlocked;
-		await new Promise((resolve) => setTimeout(resolve, 20));
-		if (process.env.FAKE_OBSERVE) {
-			this.observer = observe([process.execPath, "-e", ${JSON.stringify(observerScript)}], process.env);
-			await this.observer.done;
-		}
-		this.ready = true;
-	}
+	constructor(notify) { this.notify = notify; }
 	async run(request) {
-		if (!this.ready || this.closed) throw new Error("Team is not open");
 		log("start", request);
 		if (process.env.FAKE_LAUNCH_ERROR) throw new Error("startup failed");
 		const { task, message } = request;
 		const [word] = message.split(/\\s/);
-		if (word === "blocked") this.onBlocked(task, "t1", "Needs input");
+		if (word === "blocked") this.notify("[Agent " + task + " blocked in t1] Needs input");
 		const id = process.pid * 1000 + ++sequence;
 		const answers = {
 			json: "draft" + fence(1) + "final" + fence({ pid: id }),
@@ -51,23 +38,19 @@ export class Team {
 		});
 		return { result, terminal: "t1", session: request.parent ? "child.jsonl" : undefined };
 	}
-	async close() {
-		if (this.closed) return;
-		this.closed = true;
-		log("close");
-		clearInterval(this.inbox);
+	async stop() {
+		log("stop");
 		for (const [timer, resolve] of this.jobs) {
 			clearTimeout(timer);
 			resolve({ error: "Team stopped" });
 		}
 		this.jobs.clear();
-		await this.observer?.stop();
 	}
 }
 `;
 
 type Request = { task: string; message: string; cwd: string; model?: string; tools?: string; command: string[]; parent?: string; profile?: string };
-type Entry = { event: "open" | "end" | "close" } | { event: "start"; request: Request };
+type Entry = { event: "end" | "stop" } | { event: "start"; request: Request };
 let directory: string;
 
 function setup() {
@@ -107,7 +90,7 @@ afterEach(() => {
 });
 
 describe("wf agent()", () => {
-	it("shares an inbox, limits concurrency and passes model, tools and the unmodified task", () => {
+	it("limits concurrency and passes model, tools and the unmodified task", () => {
 		const { run, calls, requests } = setup();
 		const long = `long ${"x".repeat(200_000)}\r\n --fresh "café" \t\n`;
 		const results = run(settle(`agent("one", { model: "p/m:low", tools: "" }), agent("two"), agent("three"), agent("four"), agent(${JSON.stringify(long)})`), { WF_CONCURRENCY: "2" });
@@ -116,7 +99,6 @@ describe("wf agent()", () => {
 		let peak = 0;
 		for (const { event } of calls()) peak = Math.max(peak, (running += event === "start" ? 1 : event === "end" ? -1 : 0));
 		expect(peak).toBe(2);
-		expect(calls().map(({ event }) => event).filter((event) => event === "open" || event === "close")).toEqual(["open", "close"]);
 		expect(requests().map(({ task }) => task)).toEqual(["wf-1", "wf-2", "wf-3", "wf-4", "wf-5"]);
 		expect(requests().at(-1)?.message).toBe(long);
 		expect(requests()[0]).toEqual({ task: "wf-1", message: "one", cwd: realpathSync(directory), command: ["pi"], model: "p/m:low", tools: "" });
@@ -135,27 +117,17 @@ describe("wf agent()", () => {
 		expect(calls()).toEqual([]);
 	});
 
-	it("reports a launch failure for a large prompt and still closes the team", () => {
+	it("reports a launch failure for a large prompt", () => {
 		const { run, calls } = setup();
 		const [result] = run(settle('agent("x".repeat(2_000_000))'), { FAKE_LAUNCH_ERROR: "1" });
 		expect(result).toEqual({ error: "startup failed" });
-		expect(calls().map(({ event }) => event)).toEqual(["open", "start", "close"]);
+		expect(calls().map(({ event }) => event)).toEqual(["start"]);
 	});
 
-	it("forwards blocked notices and explicit messages without terminal escapes", () => {
+	it("prints live notices from the team", () => {
 		const { run, stdout } = setup();
-		run(settle('agent("blocked")'), { FAKE_OBSERVE: "1" });
-		expect(stdout()).toContain("[wf-1 blocked at t1] Needs input\n");
-		expect(stdout()).toContain("[Message from wf-1] hello\n");
-		expect(stdout()).not.toContain("\x1b");
-		expect(stdout()).not.toContain("detached from");
-		expect(stdout()).not.toContain("[pi-inbox]");
-	});
-
-	it("reopens for a later batch after releasing an idle inbox", () => {
-		const { run, calls } = setup();
-		run(`await agent("one"); await agent("two"); console.log("null");`);
-		expect(calls().map(({ event }) => event)).toEqual(["open", "start", "end", "close", "open", "start", "end", "close"]);
+		run(settle('agent("blocked")'));
+		expect(stdout()).toContain("[Agent wf-1 blocked in t1] Needs input\n");
 	});
 
 	it("resolves to the answer's final JSON block and rejects failures, other answers, and calls past WF_MAX_AGENTS", () => {
@@ -173,7 +145,7 @@ describe("wf agent()", () => {
 		expect(over).toEqual({ error: "WF_MAX_AGENTS (5) reached" });
 	});
 
-	it("includes cached calls in WF_MAX_AGENTS without opening an inbox", () => {
+	it("includes cached calls in WF_MAX_AGENTS without launching a worker", () => {
 		const { run, calls } = setup();
 		const body = settle('agent("one"), agent("two")');
 		const first = run(body);
@@ -246,6 +218,6 @@ describe("wf agent()", () => {
 	it("stops in-flight children when the workflow exits early", () => {
 		const { run, calls } = setup();
 		expect(() => run(`await Promise.all([agent("fail"), agent("slow")]);`)).toThrow("boom");
-		expect(calls().map(({ event }) => event)).toEqual(["open", "start", "start", "end", "close"]);
+		expect(calls().map(({ event }) => event)).toEqual(["start", "start", "end", "stop"]);
 	});
 });
