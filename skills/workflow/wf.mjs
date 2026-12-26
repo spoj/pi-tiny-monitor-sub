@@ -14,7 +14,7 @@ function positiveLimit(name, fallback) {
 const limit = positiveLimit("WF_CONCURRENCY", 16);
 const cap = positiveLimit("WF_MAX_AGENTS", 100);
 const outDir = join(dirname(process.argv[1]), "out");
-mkdirSync(outDir, { recursive: true });
+mkdirSync(outDir, { recursive: true, mode: 0o700 });
 const copies = new Map();
 const waiting = [];
 let active = 0;
@@ -80,7 +80,7 @@ export async function agent(task, { model, tools, json } = {}) {
 		if (!cached) {
 			// Simultaneous resumes must not share a staging file.
 			const pending = `${file}.${process.pid}.tmp`;
-			writeFileSync(pending, answer);
+			writeFileSync(pending, answer, { mode: 0o600 });
 			renameSync(pending, file);
 			console.log(`#${n} done in ${Math.round((Date.now() - startedAt) / 1000)}s: ${file}`);
 		}
