@@ -28,7 +28,10 @@ export default function piTinyMonitorSub(pi: ExtensionAPI): void {
 	function notify(text: string) {
 		if (stopped) return;
 		const item = { type: "text" as const, text };
-		if (pending) return void pending.push(item);
+		if (pending) {
+			pending.push(item);
+			return;
+		}
 		pending = [item];
 		pi.sendMessage({ customType: "pi-sub", content: pending, display: true }, { deliverAs: "steer", triggerTurn: true });
 	}
@@ -50,6 +53,7 @@ export default function piTinyMonitorSub(pi: ExtensionAPI): void {
 	}
 
 	async function launch(ctx: ExtensionContext, agent: Agent, message: string, signal?: AbortSignal) {
+		if (stopped) throw new Error("Session has shut down.");
 		const { task } = agent;
 		if (task === "parent" || task === assignment()?.task) throw new Error("Choose a distinct task_name.");
 		if (team.size >= maxActive) throw new Error(`${maxActive} active agents; wait for a result before starting more.`);
@@ -112,8 +116,9 @@ export default function piTinyMonitorSub(pi: ExtensionAPI): void {
 			description: "Stop one running child by task name, or explicitly pass all:true instead to stop all your children.",
 			parameters: Type.Object({ target: Type.Optional(task), all: Type.Optional(Type.Boolean()) }),
 			async execute(_id, { target, all }) {
-				if (Boolean(target) === (all === true)) throw new Error("Provide a target or all:true, not both.");
-				await team.stop(target);
+				if (target && !all) await team.stop(target);
+				else if (target === undefined && all === true) await team.stop();
+				else throw new Error("Provide a target or all:true, not both.");
 				return { content: [{ type: "text", text: `Stopped ${target ?? "all agents"}.` }], details: undefined };
 			},
 		});

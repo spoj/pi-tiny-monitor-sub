@@ -116,18 +116,22 @@ export class Team {
 		const node = process.versions.bun ? "node" : process.execPath;
 		const root = await hc("run", "--bg", "--rm", "--name", group.name, "--no-parent",
 			"--", node, inbox, String(process.pid), group.dir, inboxPrefix);
+		if (this.#inbox !== group) {
+			await hc("kill", group.name).catch(() => {});
+			throw new Error("Stopped during startup");
+		}
 		group.root = root.address;
 		const observer = stream("attach", "--observe", group.name);
 		group.observer = observer;
 		createInterface({ input: observer.stdout }).on("line", line => {
 			// Ignore HC's own attach and detach notices.
 			const start = line.indexOf(inboxPrefix);
-			if (start < 0 || !group.jobs.size) return;
+			if (start < 0 || group !== this.#inbox) return;
 			const text = plain(line.slice(start + inboxPrefix.length));
 			if (text.trim()) this.#notify(text.slice(0, 16384));
 		});
 		observer.on("error", () => {}).once("close", () => {
-			if (group.jobs.size) this.#notify("Live messages to parent unavailable. Worker results will still arrive.");
+			if (group === this.#inbox) this.#notify("Live messages to parent unavailable. Worker results will still arrive.");
 		});
 
 		// Subscribe before launching. A fast worker can exit before hc run returns.
@@ -135,14 +139,16 @@ export class Team {
 		group.events = events;
 		const ready = Promise.withResolvers();
 		const failed = () => {
-			const error = "HC event stream closed";
+			const error = "HC event stream closed or incomplete";
 			ready.reject(new Error(error));
-			for (const job of group.jobs.values()) job.exit.resolve({ error });
+			void this.#close(group, error);
 		};
 		events.once("error", failed).once("close", failed);
 		createInterface({ input: events.stdout }).on("line", line => {
 			let event;
 			try { event = JSON.parse(line); } catch { failed(); return; }
+			// A missed exit would leave a worker waiting forever after startup.
+			if (event.method === "missed") return failed();
 			if (Array.isArray(event.terminals)) return ready.resolve();
 			const { type, data, terminal } = event.params ?? {};
 			for (const job of group.jobs.values()) {
@@ -174,14 +180,15 @@ export class Team {
 		group.jobs.set(task, job);
 		const file = join(group.dir, randomUUID());
 		job.result = this.#wait(group, job, file);
-		let saved;
+		let saved, submitted = false;
 		try {
 			await (group.ready ??= this.#open(group));
 			signal?.throwIfAborted();
-			if (job.stopped) throw new Error("Stopped during startup");
+			if (job.stopped || this.#inbox !== group) throw new Error("Stopped during startup");
 			const request = { task, message, team: group.name, hcSession: hcEnv().HC_SESSION };
 			writeFileSync(file, JSON.stringify(request), { flag: "wx", mode: 0o600 });
 			saved = session ?? newSession(parent, cwd);
+			submitted = true;
 			const worker = await hc("run", "--bg", "--rm", "--no-notify", "--parent", group.name,
 				"--name", name, "--cwd", cwd, "--", ...command, ...(profile ? ["--agent-dir", profile] : []),
 				"-e", extension, "--pi-sub-job", file, "--no-approve",
@@ -195,7 +202,7 @@ export class Team {
 			if (job.stopped) throw new Error("Stopped during launch");
 			return { terminal: worker.address, session: saved, cwd, result: job.result };
 		} catch (error) {
-			if (job.terminal || existsSync(file)) await hc("kill", job.terminal ?? name).catch(() => {});
+			if (submitted && this.#inbox === group) await hc("kill", job.terminal ?? name).catch(() => {});
 			if (!session && saved && !job.terminal) remove(saved);
 			job.exit.resolve({ error: "Launch failed" });
 			await job.result;
@@ -223,34 +230,41 @@ export class Team {
 			remove(file);
 			remove(file + ".answer");
 			group.jobs.delete(job.task);
-			if (!group.jobs.size) {
-				this.#inbox = undefined;
-				group.events?.kill();
-				group.observer?.kill();
-				remove(group.dir);
-				if (group.root) void hc("kill", group.root).catch(() => {});
-			}
+			if (!group.jobs.size) void this.#close(group);
 		}
 	}
 
+	// Removing the directory revokes the HC parent's lease even if HC is
+	// unreachable and Pi itself stays alive (e.g. /reload).
+	#close(group, error) {
+		if (group !== this.#inbox) return;
+		this.#inbox = undefined;
+		for (const job of group.jobs.values()) {
+			if (!error) job.stopped = true;
+			job.exit.resolve({ error });
+		}
+		group.events?.kill();
+		group.observer?.kill();
+		remove(group.dir);
+		if (group.root) return hc("kill", group.name).catch(() => {});
+	}
+
 	async stop(target) {
-		const jobs = this.#inbox?.jobs;
-		if (target !== undefined && !jobs?.has(target)) throw new Error(`No running agent named ${target}.`);
-		if (!jobs) return;
-		const selected = target === undefined ? [...jobs.values()] : [jobs.get(target)];
-		await Promise.all(selected.map(async job => {
-			job.stopped = true;
-			if (job.terminal) {
-				try { await hc("kill", job.terminal); }
-				catch (error) {
-					if (jobs.get(job.task) === job) {
-						job.stopped = false;
-						throw error;
-					}
+		const group = this.#inbox;
+		if (target === undefined) return group && this.#close(group);
+		const job = group?.jobs.get(target);
+		if (!job) throw new Error(`No running agent named ${target}.`);
+		job.stopped = true;
+		if (job.terminal) {
+			try { await hc("kill", job.terminal); }
+			catch (error) {
+				if (group.jobs.get(target) === job) {
+					job.stopped = false;
+					throw error;
 				}
-				job.exit.resolve({});
 			}
-			await job.result;
-		}));
+			job.exit.resolve({});
+		}
+		await job.result;
 	}
 }

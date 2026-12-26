@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import extension from "../src/index.ts";
@@ -61,7 +61,7 @@ function fakeHC() {
 		}
 		done(null, { stdout: JSON.stringify({ address }) });
 	});
-	return { inbox: () => inbox, killed, launches, finish, event };
+	return { inbox: () => inbox, killed, launches, finish, event, terminals };
 }
 
 type Handler = (...args: any[]) => any;
@@ -94,6 +94,7 @@ function setup({ saved = true, mode = "tui", request = "" } = {}) {
 }
 
 const first = { task_name: "alpha", message: "test", model: "p/m", reasoning_effort: "low", cwd: "child" };
+const hub = expect.stringMatching(/^inbox-/);
 const more = { target: "alpha", message: "again" };
 
 describe("Pi subagent tools", () => {
@@ -115,7 +116,7 @@ describe("Pi subagent tools", () => {
 		await vi.waitFor(() => expect(pi.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ content: [{ type: "text", text: "[Agent alpha completed]\ndone" }] }), { deliverAs: "steer", triggerTurn: true }));
 		expect(killed).toEqual([]);
 		await call("stop_agent", { target: "beta" });
-		expect(killed).toEqual(["t2", "inbox"]);
+		expect(killed).toEqual(["t2", hub]);
 		expect(pi.sendMessage.mock.calls[0][0].content).toHaveLength(1);
 		const resumed = await call("followup_task", more);
 		expect(resumed.details.session).toBe(a.details.session);
@@ -129,7 +130,7 @@ describe("Pi subagent tools", () => {
 		const { call, pi } = setup();
 		await call("spawn_agent", { ...first, task_name: "instant" });
 		await vi.waitFor(() => expect(pi.sendMessage.mock.calls[0][0].content[0].text).toContain("fast"));
-		expect(killed).toEqual(["inbox"]);
+		expect(killed).toEqual([hub]);
 	});
 
 	it("requires an unambiguous stop and never targets a foreign terminal", async () => {
@@ -141,7 +142,7 @@ describe("Pi subagent tools", () => {
 		}
 		expect(killed).toEqual([]);
 		await call("stop_agent", { all: true });
-		expect(killed).toEqual(["t1", "inbox"]);
+		expect(killed).toEqual([hub]);
 		expect(pi.sendMessage).not.toHaveBeenCalled();
 	});
 
@@ -151,16 +152,41 @@ describe("Pi subagent tools", () => {
 		const launch = call("spawn_agent", first);
 		await Promise.all([expect(launch).rejects.toThrow(/Stopped/), call("stop_agent", { target: "alpha" })]);
 		expect(launches).toHaveLength(0);
-		expect(killed).toEqual(["inbox"]);
+		expect(killed).toEqual([hub]);
 	});
 
-	it("does not silently lose workers if HC stops reporting exits", async () => {
+	it.each(["lost", "missed"])("reports failures and releases the group if HC events are %s", async kind => {
 		const { killed } = fakeHC();
 		const { call, pi } = setup();
 		await call("spawn_agent", first);
-		hc.spawn.mock.results[1].value.emit("close");
+		const stream = hc.spawn.mock.results[1].value;
+		if (kind === "lost") stream.emit("close");
+		else stream.stdout.write('{"method":"missed","params":{"seq":5,"terminals":[]}}\n');
 		await vi.waitFor(() => expect(pi.sendMessage.mock.calls[0][0].content[0].text).toContain("HC event stream closed"));
-		expect(killed).toEqual(["inbox"]);
+		expect(killed).toEqual([hub]);
+	});
+
+	it("revokes the entire group on reload even when HC cannot be reached", async () => {
+		const { terminals } = fakeHC();
+		const { call, emit, pi } = setup();
+		await call("spawn_agent", first);
+		await call("spawn_agent", { ...first, task_name: "beta" });
+		const dir = dirname(terminals.get("t1")!);
+		expect(existsSync(dir)).toBe(true);
+		hc.execFile.mockImplementation((_cmd, _args, _opts, done) => done(new Error("offline")));
+		await emit("session_shutdown");
+		expect(existsSync(dir)).toBe(false);
+		expect(pi.sendMessage).not.toHaveBeenCalled();
+	});
+
+	it("keeps the worker tracked if a targeted stop fails", async () => {
+		const { finish } = fakeHC();
+		const { call, pi } = setup();
+		await call("spawn_agent", first);
+		hc.execFile.mockImplementationOnce((_cmd, _args, _opts, done) => done(new Error("offline")));
+		await expect(call("stop_agent", { target: "alpha" })).rejects.toThrow(/hc kill/);
+		finish("t1", { answer: "still working" });
+		await vi.waitFor(() => expect(pi.sendMessage.mock.calls[0][0].content[0].text).toContain("still working"));
 	});
 
 	it("ignores HC chatter before and after real inbox lines, even across UTF-8 chunks", async () => {
@@ -186,7 +212,7 @@ describe("Pi subagent tools", () => {
 
 	it("rejects duplicate names, an unavailable target, and aborted launches", async () => {
 		const { launches } = fakeHC();
-		const { call, emit } = setup();
+		const { call } = setup();
 		await Promise.all([
 			call("spawn_agent", first),
 			expect(call("spawn_agent", first)).rejects.toThrow(/running/),
@@ -196,7 +222,6 @@ describe("Pi subagent tools", () => {
 		await expect(call("send_message", { ...more, target: "other" })).rejects.toThrow(/No running/);
 		await expect(call("spawn_agent", { ...first, task_name: "gamma" }, AbortSignal.abort())).rejects.toThrow();
 		expect(launches).toHaveLength(1);
-		await emit("session_shutdown");
 	});
 
 	it("does not turn unsaved sessions into saved children, and restores the outer environment", async () => {
@@ -220,11 +245,10 @@ describe("Pi subagent tools", () => {
 
 	it("bounds active terminals even when launched concurrently", async () => {
 		const { launches } = fakeHC();
-		const { call, emit } = setup();
+		const { call } = setup();
 		const results = await Promise.allSettled(Array.from({ length: 30 }, (_, i) => call("spawn_agent", { ...first, task_name: "a" + i })));
 		expect(results.filter(r => r.status === "fulfilled")).toHaveLength(16);
 		expect(launches).toHaveLength(16);
-		await emit("session_shutdown");
 	});
 });
 

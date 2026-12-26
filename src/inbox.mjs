@@ -9,7 +9,7 @@ createInterface({ input: process.stdin, terminal: false, crlfDelay: Infinity })
 	.on("line", (line) => process.stdout.write(prefix + line + "\n"));
 
 // HC outlives a killed Pi (or workflow). Leave the terminal to take down its
-// children even if neither shutdown handlers nor the monitor can run.
+// children even if the parent cannot run its shutdown handler.
 setInterval(() => {
 	if (!existsSync(directory)) process.exit();
 	try {
