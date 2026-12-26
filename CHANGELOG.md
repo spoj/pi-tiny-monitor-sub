@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.5.1]
+
+- Treat a `not_found` response from `hc kill` during `stop_agent` as an already-finished worker instead of failing the stop and delivering a stale completion.
+- Frame live messages to the parent as single-line JSON across the inbox relay so multiline messages arrive intact in one update.
+
 ## [0.5.0]
 
 - **Breaking:** `spawn_agent` and `followup_task` no longer return a shared monitor ID. Use `stop_agent({ target: "review" })` to stop one child or `stop_agent({ all: true })` for the team. Saved follow-ups still work.

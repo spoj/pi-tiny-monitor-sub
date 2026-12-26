@@ -1,18 +1,29 @@
 {
   "name": "pi-tiny-monitor-sub",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Fresh Pi subagents, messaging and workflows on Herdr Core",
   "type": "module",
-  "keywords": ["pi-package"],
+  "keywords": [
+    "pi-package"
+  ],
   "license": "MIT",
-  "files": ["README.md", "CHANGELOG.md", "src", "skills"],
+  "files": [
+    "README.md",
+    "CHANGELOG.md",
+    "src",
+    "skills"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/spoj/pi-tiny-monitor-sub.git"
   },
   "pi": {
-    "extensions": ["./src/index.ts"],
-    "skills": ["./skills"]
+    "extensions": [
+      "./src/index.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
   },
   "scripts": {
     "test": "vitest run",
