@@ -189,6 +189,48 @@ describe("Pi subagent tools", () => {
 		await vi.waitFor(() => expect(pi.sendMessage.mock.calls[0][0].content[0].text).toContain("still working"));
 	});
 
+	it("succeeds silently when a targeted stop races with terminal removal", async () => {
+		const { event, finish, killed, terminals } = fakeHC();
+		const { call, pi } = setup();
+		await Promise.all([call("spawn_agent", first), call("spawn_agent", { ...first, task_name: "beta" })]);
+		// Alpha wrote its answer and exited before hc kill ran, while its finished event is still in flight.
+		writeFileSync(terminals.get("t1")! + ".answer", JSON.stringify({ answer: "too late" }));
+		hc.execFile.mockImplementationOnce((_cmd, _args, _opts, done) => done(Object.assign(new Error("exit 3"), {
+			stderr: JSON.stringify({ error: { kind: "not_found", message: 'no terminal "t1"' } }),
+		})));
+		await expect(call("stop_agent", { target: "alpha" })).resolves.toMatchObject({ content: [{ text: "Stopped alpha." }] });
+		expect(killed).toEqual([]);
+		event("finished", "t1");
+		await Promise.resolve();
+		expect(pi.sendMessage).not.toHaveBeenCalled();
+		finish("t2", { answer: "sibling ok" });
+		await vi.waitFor(() => expect(pi.sendMessage.mock.calls[0][0].content.map((item: { text: string }) => item.text)).toEqual(["[Agent beta completed]\nsibling ok"]));
+		expect(killed).toEqual([hub]);
+	});
+
+	it("frames multiline parent messages as single JSON lines and strips escaped VT codes", async () => {
+		const fake = fakeHC();
+		const { call, pi } = setup();
+		await call("spawn_agent", first);
+		const team = new Team(vi.fn());
+		const self = { task: "alpha", team: "inbox-X", message: "", hcSession: "test" };
+		await team.send("parent", "line 1\nline 2 你好", self);
+		const sendCall = hc.execFile.mock.calls.at(-1)?.[1] as string[];
+		expect(sendCall.slice(1, 3)).toEqual(["send", "inbox-X"]);
+		expect(sendCall[3]).toBe(JSON.stringify("[Message from alpha] line 1\nline 2 你好"));
+
+		const inbox = fake.inbox();
+		inbox.write(Buffer.from(
+			`[pi-inbox]${JSON.stringify("[Message from alpha] line 1\nline 2 你好")}\n` +
+			`[pi-inbox]${JSON.stringify("[Message from beta] \x1b[31mred\x1b[0m")}\n`,
+		));
+		expect(pi.sendMessage).toHaveBeenCalledOnce();
+		expect(pi.sendMessage.mock.calls[0][0].content.map((item: { text: string }) => item.text)).toEqual([
+			"[Message from alpha] line 1\nline 2 你好",
+			"[Message from beta] red",
+		]);
+	});
+
 	it("ignores HC chatter before and after real inbox lines, even across UTF-8 chunks", async () => {
 		const fake = fakeHC();
 		const { call, pi, emit } = setup();

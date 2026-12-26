@@ -20,6 +20,14 @@ function plain(line) {
 	return stripVTControlCharacters(line).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
 }
 
+function decodeInboxLine(raw) {
+	try {
+		const parsed = JSON.parse(raw);
+		if (typeof parsed === "string") return plain(parsed);
+	} catch {}
+	return raw;
+}
+
 function hcEnv() {
 	// Terminal IDs repeat across cores. Never accidentally address the caller's
 	// socket, identify as a same-numbered worker, or auto-parent across sessions.
@@ -58,7 +66,9 @@ async function send(team, from, target, message) {
 		throw new Error("Send plain text up to 8 KiB; use a file for larger messages.");
 	}
 	const parent = target === "parent";
-	const args = ["send", ...(parent ? [] : ["--if", "working"]), parent ? team : address(team, target), `[Message from ${from}] ${message}`];
+	const body = `[Message from ${from}] ${message}`;
+	// Single-line JSON keeps multiline parent messages intact across the raw PTY relay.
+	const args = ["send", ...(parent ? [] : ["--if", "working"]), parent ? team : address(team, target), parent ? JSON.stringify(body) : body];
 	// Fresh Pi TUIs can keep repainting past HC's first startup grace period.
 	// Retry only when HC explicitly guarantees it has not typed anything.
 	const deadline = Date.now() + 16_000;
@@ -127,7 +137,7 @@ export class Team {
 			// Ignore HC's own attach and detach notices.
 			const start = line.indexOf(inboxPrefix);
 			if (start < 0 || group !== this.#inbox) return;
-			const text = plain(line.slice(start + inboxPrefix.length));
+			const text = decodeInboxLine(plain(line.slice(start + inboxPrefix.length)));
 			if (text.trim()) this.#notify(text.slice(0, 16384));
 		});
 		observer.on("error", () => {}).once("close", () => {
@@ -258,7 +268,7 @@ export class Team {
 		if (job.terminal) {
 			try { await hc("kill", job.terminal); }
 			catch (error) {
-				if (group.jobs.get(target) === job) {
+				if (group.jobs.get(target) === job && error.detail?.kind !== "not_found") {
 					job.stopped = false;
 					throw error;
 				}

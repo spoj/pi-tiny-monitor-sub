@@ -203,7 +203,7 @@ try {
 	start();
 	const first = prompt("PARENT-SECRET");
 	const alpha = await launched(first, "spawn_agent", "alpha");
-	await until(() => received("RESULT-ALPHA") && received("HELLO-FROM-ALPHA") && received("second line 你好"), "worker result and multiline live message");
+	await until(() => received("RESULT-ALPHA") && received("[Message from alpha] HELLO-FROM-ALPHA\nsecond line 你好"), "worker result and atomic multiline live message");
 	const names = requests.find(r => !r.assignment).tools.map(t => t.function.name);
 	assert(names.includes("stop_agent") && !names.some(name => name.startsWith("monitor")));
 	assert(!requests.some(r => r.assignment && JSON.stringify(r.messages).includes("PARENT-SECRET")));
