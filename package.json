@@ -1,7 +1,7 @@
 {
   "name": "pi-tiny-monitor-sub",
   "version": "0.4.1",
-  "description": "Fresh Pi subagents, messaging and workflows on Herdr Core and pi-tiny-monitor",
+  "description": "Fresh Pi subagents, messaging and workflows on Herdr Core",
   "type": "module",
   "keywords": ["pi-package"],
   "license": "MIT",

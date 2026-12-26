@@ -11,7 +11,7 @@ A workflow is a script that coordinates child agents and decides what to report.
 
 ## Run it
 
-Write an ES module in a fresh directory (e.g. `mktemp -d /tmp/workflow-XXXX`). Run it with Node under `monitor` from the working directory the agents should use. Workflows use the same Herdr Core (`hc`) runtime as the native agent tools. Progress, blocked notices and explicit child messages appear in the monitor output. Print the result last and write bulky output to files.
+Write an ES module in a fresh directory (e.g. `mktemp -d /tmp/workflow-XXXX`). Run it with Node from the working directory the agents should use. Use `monitor` for background delivery if available. Progress, blocked notices and explicit child messages go to stdout. Print the result last and write bulky output to files.
 
 Import `agent` from the `file://` URL of `wf.mjs` in this skill's directory. `agent(task, { model, tools, json })` resolves to the final answer, or with `json: true` to the final JSON block. It rejects if the agent fails or the JSON does not parse. `model` takes `provider/id[:thinking]` and defaults to Pi's default model. `tools` takes a Pi `--tools` list. Use the task's first line as a short progress label. Agents can read local instructions but don't inherit the parent conversation, so include the context they need in the task. When a saved Pi parent is available, its session is linked.
 
