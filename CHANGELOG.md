@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.5.0]
 
 - **Breaking:** `spawn_agent` and `followup_task` no longer return a shared monitor ID. Use `stop_agent({ target: "review" })` to stop one child or `stop_agent({ all: true })` for the team. Saved follow-ups still work.
 - Subagents now need only Pi, Node and HC. The live inbox closes after the last task. Losing its reader no longer cancels work or prevents final answers. A gap in the separate HC terminal lifecycle stream now fails the group instead of waiting indefinitely.
